@@ -7,6 +7,8 @@ import readline from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
+import { setTimeout as delay } from "node:timers/promises";
+import { createActivityWatchdog, createWorkspaceMonitor, sampleProcessTree } from "../server/codex-activity.mjs";
 import {
   buildCodexEnvironment,
   diagnoseCodexLaunch,
@@ -373,6 +375,7 @@ function createMockCodex(tmpDir, { discoverable = false } = {}) {
   const mockJsPath = path.join(tmpDir, "mock-codex.mjs");
   const mockScript = `
 import fs from "node:fs";
+import { spawn } from "node:child_process";
 
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
@@ -388,6 +391,35 @@ const outIdx = args.indexOf("-o");
 const outPath = outIdx !== -1 ? args[outIdx + 1] : null;
 const schemaIdx = args.indexOf("--output-schema");
 const schemaPath = schemaIdx !== -1 ? args[schemaIdx + 1] : null;
+
+if (stdinText.includes("HARD_TIMEOUT_PROBE")) {
+  const source = "setInterval(() => require('node:fs').appendFileSync('heartbeat.txt', 'x'), 40)";
+  spawn(process.execPath, ["-e", source], { stdio: "inherit" });
+  setInterval(() => console.error("正在执行步骤 " + Date.now()), 100);
+}
+
+if (stdinText.includes("SHORT_WAIT")) {
+  await new Promise((r) => setTimeout(r, 1300));
+}
+
+if (stdinText.includes("WATCHDOG_NOISE") || stdinText.includes("WATCHDOG_LOGS") || stdinText.includes("WATCHDOG_FILES")) {
+  const noise = stdinText.includes("WATCHDOG_NOISE");
+  for (let step = 0; step < 20; step++) {
+    if (noise) {
+      console.error("WARNING: proceeding, even though we could not create PATH aliases: access denied " + step);
+      console.error(new Date().toISOString() + " WARN codex_analytics::client: telemetry export failed " + step);
+      console.log(JSON.stringify({ type: "analytics.heartbeat", step }));
+      console.log("This is not a JSONL protocol event " + step);
+    } else if (stdinText.includes("WATCHDOG_LOGS")) {
+      if (step < 10) console.log(JSON.stringify({ type: "item.completed", item: { id: "step-" + step, type: "reasoning" } }));
+      else console.error("正在执行验证步骤 " + step);
+    } else {
+      fs.writeFileSync("progress.txt", String(step));
+    }
+    await new Promise((r) => setTimeout(r, 4000));
+  }
+  process.exit(0);
+}
 
 if (stdinText.includes("SLEEP_LONG")) {
   console.log(JSON.stringify({ type: "thread.started", thread_id: "thread-sleep-1" }));
@@ -525,6 +557,259 @@ function callTool(client, name, args = {}) {
   return client.request("tools/call", { name, arguments: args });
 }
 
+async function toolData(client, name, args) {
+  return (await callTool(client, name, args)).result.structuredContent;
+}
+
+test("有效 JSONL、stderr 和真实文件修改维持活性，只有噪声的任务触发熔断", { timeout: 115_000 }, async (t) => {
+  const root = testDirectory(t);
+  const client = new McpTestClient({ CODEX_BIN: createMockCodex(root), CODEX_BRIDGE_DATA_DIR: path.join(root, "data") });
+  try {
+    await toolData(client, "app_update_scheduler", { max_concurrency: 3, default_timeout_seconds: 0 });
+    const tasks = await Promise.all(["NOISE", "LOGS", "FILES"].map(async (mode) => {
+      const cwd = path.join(root, mode);
+      fs.mkdirSync(cwd);
+      return await toolData(client, "codex_run", {
+        cwd, task: `WATCHDOG_${mode}`, stall_timeout_seconds: 60, include_diff_stat: false, background: true,
+      });
+    }));
+    const [noiseId, logsId, filesId] = tasks.map((task) => task.task_id);
+    let sawEffectiveEvent = false;
+    let sawEffectiveStderr = false;
+    let statuses;
+    const deadline = Date.now() + 100_000;
+    do {
+      await delay(1000);
+      statuses = await Promise.all(tasks.map(({ task_id }) => toolData(client, "codex_status", { task_id })));
+      const logs = statuses[1];
+      sawEffectiveEvent ||= logs.activity_signal === "stdout_event";
+      sawEffectiveStderr ||= logs.activity_signal === "stderr_progress";
+    } while (Date.now() < deadline && statuses.some(({ status }) => status === "running" || status === "queued"));
+
+    const [noise, logs, files] = statuses;
+    assert.ok(sawEffectiveEvent);
+    assert.ok(sawEffectiveStderr);
+    assert.equal(noise.blocker?.type, "stalled", JSON.stringify(noise));
+    assert.match(noise.stall_reason, /连续 [7-9]\d 秒无有效日志且无工作区文件修改，当前阶段为 starting/);
+    assert.equal(noise.blocker.detail, noise.stall_reason);
+    assert.equal(noise.last_log_activity_at, null);
+    assert.equal(noise.last_file_activity_at, null);
+    assert.equal(noise.activity_signal, "started");
+    assert.equal(logs.status, "done");
+    assert.ok(logs.duration_sec > 70);
+    assert.equal(logs.last_activity_at, logs.last_log_activity_at);
+    assert.equal(files.status, "done");
+    assert.ok(files.duration_sec > 70);
+    assert.equal(files.last_log_activity_at, null);
+    assert.equal(files.activity_signal, "workspace_file");
+    assert.ok(files.last_file_activity_at);
+    assert.equal(files.last_activity_at, files.last_file_activity_at);
+
+    const dashboard = await toolData(client, "app_get_dashboard");
+    const summaries = new Map(dashboard.tasks.map((task) => [task.id, task]));
+    assert.equal(summaries.get(logsId).last_log_activity_at, logs.last_log_activity_at);
+    assert.equal(summaries.get(filesId).last_file_activity_at, files.last_file_activity_at);
+    assert.equal(summaries.get(noiseId).stall_reason, noise.stall_reason);
+    const detail = await toolData(client, "app_get_task_detail", { task_id: noiseId });
+    assert.equal(detail.task.stall_reason, noise.stall_reason);
+    assert.ok(Date.parse(detail.task.finished_at) > Date.parse(detail.task.last_activity_at));
+    assert.match(detail.log_tail, /codex_analytics/);
+  } finally {
+    await client.close();
+  }
+});
+
+test("总时长默认关闭，显式正数可强制结束活跃任务和子进程，任务可覆盖为零", async (t) => {
+  const root = testDirectory(t);
+  const env = isolatedServerEnv(root, {
+    CODEX_BIN: createMockCodex(root), CODEX_BRIDGE_TIMEOUT_SEC: "", CODEX_BRIDGE_STALL_TIMEOUT_SEC: "",
+  });
+  const client = new McpTestClient(env);
+  try {
+    const dashboard = await toolData(client, "app_get_dashboard");
+    assert.equal(dashboard.scheduler.default_timeout_seconds, 0);
+    assert.equal(dashboard.scheduler.stall_timeout_seconds, 600);
+    const { result } = await client.request("tools/list", {});
+    const schemas = new Map(result.tools.map((tool) => [tool.name, tool.inputSchema.properties]));
+    for (const name of ["codex_run", "codex_resume", "codex_review", "app_dispatch_task", "app_resume_task"]) {
+      assert.equal(schemas.get(name).timeout_seconds.minimum, 0);
+      assert.equal(schemas.get(name).stall_timeout_seconds.minimum, 60);
+      assert.equal(schemas.get(name).stall_timeout_seconds.maximum, 3600);
+    }
+    assert.equal(schemas.get("app_update_scheduler").default_timeout_seconds.minimum, 0);
+    const invalid = await toolData(client, "app_update_scheduler", { default_timeout_seconds: -1, stall_timeout_seconds: 3600 });
+    assert.equal(invalid.ok, false);
+    assert.equal((await toolData(client, "codex_status")).scheduler.stall_timeout_seconds, 600);
+
+    const run = { cwd: root, include_diff_stat: false };
+    assert.equal((await toolData(client, "codex_run", { ...run, task: "SHORT_WAIT" })).status, "done");
+    const settings = await toolData(client, "app_update_scheduler", { default_timeout_seconds: 1, stall_timeout_seconds: 3600 });
+    assert.equal(settings.settings.default_timeout_seconds, 1);
+    assert.equal(settings.settings.stall_timeout_seconds, 3600);
+    const timedOut = await toolData(client, "codex_run", { ...run, task: "HARD_TIMEOUT_PROBE" });
+    assert.equal(timedOut.blocker?.type, "timeout", JSON.stringify(timedOut));
+    assert.equal(timedOut.activity_signal, "stderr_progress");
+    assert.equal(timedOut.stall_reason, null);
+    const heartbeat = path.join(root, "heartbeat.txt");
+    const count = fs.statSync(heartbeat).size;
+    assert.ok(count > 0);
+    await delay(180);
+    assert.equal(fs.statSync(heartbeat).size, count);
+    assert.equal((await toolData(client, "codex_run", { ...run, task: "SHORT_WAIT", timeout_seconds: 0 })).status, "done");
+    const review = await toolData(client, "codex_review", { cwd: root, instructions: "SHORT_WAIT" });
+    assert.equal(review.blocker?.type, "timeout");
+    const resumed = await toolData(client, "codex_resume", {
+      cwd: root, session_id: "thread-shared-123", instruction: "SHORT_WAIT", timeout_seconds: 0, include_diff_stat: false,
+    });
+    assert.equal(resumed.status, "done");
+    assert.equal((await toolData(client, "app_update_scheduler", { default_timeout_seconds: 0 })).settings.default_timeout_seconds, 0);
+  } finally {
+    await client.close();
+  }
+});
+
+test("迁移旧默认值并持久化版本，保留历史自定义值和新版显式设置", async (t) => {
+  const root = testDirectory(t);
+  const env = isolatedServerEnv(root, {
+    CODEX_BIN: createMockCodex(root), CODEX_BRIDGE_TIMEOUT_SEC: "", CODEX_BRIDGE_STALL_TIMEOUT_SEC: "",
+  });
+  fs.mkdirSync(env.CODEX_BRIDGE_DATA_DIR);
+  const stateFile = path.join(env.CODEX_BRIDGE_DATA_DIR, "state.json");
+  async function inspectState(callback) {
+    const client = new McpTestClient(env);
+    try {
+      const { scheduler } = await toolData(client, "codex_status");
+      await callback(scheduler, client);
+    } finally {
+      await client.close();
+    }
+  }
+  function saveLegacy(default_timeout_seconds, stall_timeout_seconds) {
+    fs.writeFileSync(stateFile, JSON.stringify({ settings: { default_timeout_seconds, stall_timeout_seconds }, tasks: [] }));
+  }
+  saveLegacy(950, 45);
+  await inspectState((scheduler) => {
+    assert.equal(scheduler.default_timeout_seconds, 950);
+    assert.equal(scheduler.stall_timeout_seconds, 45);
+  });
+  saveLegacy(600, 180);
+  await inspectState(async (scheduler, client) => {
+    assert.equal(scheduler.default_timeout_seconds, 0);
+    assert.equal(scheduler.stall_timeout_seconds, 600);
+    const migrated = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.ok(migrated.settings_version >= 2);
+    assert.equal(migrated.settings.default_timeout_seconds, 0);
+    assert.equal(migrated.settings.stall_timeout_seconds, 600);
+    const changed = await toolData(client, "app_update_scheduler", { default_timeout_seconds: 600, stall_timeout_seconds: 180 });
+    assert.equal(changed.ok, true);
+  });
+  await inspectState((scheduler) => {
+    assert.equal(scheduler.default_timeout_seconds, 600);
+    assert.equal(scheduler.stall_timeout_seconds, 180);
+  });
+});
+
+test("无进展判定先宽限再复核，CPU 增量或复核期间的新进展可撤销熔断", async () => {
+  function harness(phase, effort, samples) {
+    let time = 0;
+    const reasons = [];
+    const signals = [];
+    let probes = 0;
+    const watchdog = createActivityWatchdog({
+      stallMs: 60_000, effort, stage: () => phase, now: () => time,
+      sampleCpu: async () => samples[probes++],
+      onActivity: (signal) => signals.push(signal), onStall: (reason) => reasons.push(reason),
+    });
+    return { watchdog, reasons, signals, probes: () => probes, async tick(at, confirm) { time = at; await watchdog.check(confirm); } };
+  }
+
+  for (const [phase, effort, probeAt] of [["reasoning", "high", 90_000], ["reasoning", "xhigh", 120_000], ["running:command_execution", "low", 90_000]]) {
+    const idle = new Map([["process", 4]]);
+    const clock = harness(phase, effort, [idle, idle]);
+    await clock.tick(probeAt - 1);
+    assert.equal(clock.probes(), 0);
+    await clock.tick(probeAt);
+    await clock.tick(probeAt + 9_999);
+    assert.equal(clock.probes(), 1);
+    assert.deepEqual(clock.reasons, []);
+    await clock.tick(probeAt + 10_000);
+    assert.equal(clock.reasons.length, 1);
+    assert.ok(clock.reasons[0].includes(phase));
+    assert.match(clock.reasons[0], /未检测到进程树的有效 CPU 增量/);
+  }
+
+  const command = harness("running:command_execution", "high", [new Map([["child", 3]]), new Map([["child", 9]]), null, null]);
+  await command.tick(90_000);
+  await command.tick(100_000);
+  assert.deepEqual(command.signals, ["process_cpu"]);
+  assert.deepEqual(command.reasons, []);
+  await command.tick(190_000);
+  await command.tick(200_000, () => command.watchdog.touch("workspace_file"));
+  assert.deepEqual(command.signals, ["process_cpu", "workspace_file"]);
+  assert.deepEqual(command.reasons, []);
+  command.watchdog.stop();
+  await command.tick(600_000);
+  assert.equal(command.probes(), 4);
+});
+
+test("工作区监测排除依赖、Git 元数据和桥接日志，可识别同长度改写和新增", async (t) => {
+  const cwd = testDirectory(t);
+  const dataDir = path.join(cwd, "bridge-data");
+  const source = path.join(cwd, "src");
+  const ignoredDirs = [path.join(cwd, ".git"), path.join(source, "node_modules"), path.join(dataDir, "logs")];
+  for (const dir of [source, ...ignoredDirs]) fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(source, "file.txt");
+  fs.writeFileSync(file, "原文");
+  await delay(35);
+  let signals = 0;
+  const monitor = createWorkspaceMonitor(cwd, { dataDir, startedAt: Date.now(), onActivity: () => signals++ });
+  try {
+    await monitor.poll();
+    await delay(35);
+    for (const dir of ignoredDirs) fs.writeFileSync(path.join(dir, "change"), "变化");
+    fs.writeFileSync(path.join(dataDir, "state.json"), "{}");
+    fs.writeFileSync(path.join(dataDir, "state.json.123.tmp"), "{}");
+    await monitor.poll();
+    assert.equal(signals, 0);
+
+    fs.writeFileSync(file, "改写");
+    await monitor.poll();
+    assert.equal(signals, 1);
+    await monitor.poll();
+    assert.equal(signals, 1);
+    fs.writeFileSync(path.join(source, "new.txt"), "新增");
+    await monitor.poll();
+    assert.equal(signals, 2);
+  } finally {
+    await monitor.stop();
+  }
+  assert.equal(monitor.poll(), undefined);
+});
+
+test("操作系统 CPU 采样包含实际子进程的累计执行时间", { timeout: 20_000 }, async () => {
+  const worker = spawn(process.execPath, ["-e", `
+    setInterval(() => {
+      const until = Date.now() + 30;
+      while (Date.now() < until) Math.sqrt(Math.random());
+    }, 40);
+  `], { stdio: "ignore", windowsHide: true });
+  const closed = new Promise((resolve) => worker.once("close", resolve));
+  const readWorkerCpu = async () => {
+    const tree = await sampleProcessTree(process.pid);
+    return [...(tree || [])].find(([identity]) => identity.startsWith(`${worker.pid}:`))?.[1];
+  };
+  try {
+    const before = await readWorkerCpu();
+    assert.equal(typeof before, "number");
+    await delay(2200);
+    const after = await readWorkerCpu();
+    assert.ok(after > before, `子进程 CPU 样本应增长，实际为 ${before} 和 ${after}`);
+  } finally {
+    worker.kill();
+    await closed;
+  }
+});
+
 test("跳过无效候选并在旧 PATH 下自动探测和执行 npm 启动器", async (t) => {
   const root = testDirectory(t);
   const globalBin = isWindows ? path.join(root, "Roaming", "npm") : path.join(root, "npm-prefix", "bin");
@@ -614,11 +899,51 @@ test("Windows 批处理运行时找不到 node 时，任务显示可执行的中
   assert.match(report.codex_error, /启动脚本找不到 Node\.js/);
 });
 
+function assertExecutionContract(stdinText, instruction) {
+  assert.ok(stdinText.startsWith(`${instruction}\n\n【执行契约】\n`));
+  assert.match(stdinText, /构建、lint 和单元测试仅使用本机既有环境/);
+  assert.match(stdinText, /目标运行环境位于远端服务器，或本机缺少所需的特定依赖版本，严禁自行联网下载或安装大体积依赖包、临时 wheel 包/);
+  assert.match(stdinText, /超时、SSL 或代理错误时，同一目标最多重试 1 次/);
+  assert.match(stdinText, /不同的命令、工具和下载方式共用该重试额度/);
+  assert.match(stdinText, /重试失败后立即停止，在 checks 或 blockers 中如实记录失败及受影响的验收项，并交回验收/);
+}
+
+test("codex_run 和 codex_resume 将网络约束注入 CLI 标准输入，运行默认使用 workspace-write", async (t) => {
+  const cwd = testDirectory(t);
+  const captureFile = path.join(cwd, "capture.json");
+  const client = new McpTestClient(isolatedServerEnv(cwd, {
+    CODEX_BIN: createMockCodex(cwd),
+    CODEX_BRIDGE_SANDBOX: "",
+    MOCK_CAPTURE_FILE: captureFile,
+  }));
+
+  try {
+    const task = "在 src/demo.js 中实现功能";
+    const run = await toolData(client, "codex_run", { cwd, task, include_diff_stat: false });
+    assert.equal(run.status, "done");
+    const runCapture = JSON.parse(fs.readFileSync(captureFile, "utf8"));
+    assertExecutionContract(runCapture.stdinText, task);
+    const sandboxIndex = runCapture.args.indexOf("-s");
+    assert.notEqual(sandboxIndex, -1);
+    assert.equal(runCapture.args[sandboxIndex + 1], "workspace-write");
+
+    const instruction = "修复 src/demo.js 中的边界情况";
+    const resume = await toolData(client, "codex_resume", {
+      cwd, session_id: run.session_id, instruction, include_diff_stat: false,
+    });
+    assert.equal(resume.status, "done");
+    const resumeCapture = JSON.parse(fs.readFileSync(captureFile, "utf8"));
+    assert.deepEqual(resumeCapture.args.slice(0, 2), ["exec", "resume"]);
+    assertExecutionContract(resumeCapture.stdinText, instruction);
+  } finally {
+    await client.close();
+  }
+});
+
 test("MCP 服务、可视化控制台、调度与堵塞恢复全流程", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-bridge-v2-test-"));
   const dataDir = path.join(tmpDir, "data");
   const workDir = path.join(tmpDir, "work");
-  const captureFile = path.join(tmpDir, "capture.json");
   fs.mkdirSync(workDir, { recursive: true });
 
   const mockBin = createMockCodex(tmpDir);
@@ -627,7 +952,6 @@ test("MCP 服务、可视化控制台、调度与堵塞恢复全流程", async (
     CODEX_BRIDGE_DATA_DIR: dataDir,
     CODEX_BRIDGE_MODEL: "gpt-6.2-sol",
     CODEX_BRIDGE_REASONING_EFFORT: "high",
-    MOCK_CAPTURE_FILE: captureFile,
   });
 
   try {
@@ -802,6 +1126,6 @@ test("MCP 服务、可视化控制台、调度与堵塞恢复全流程", async (
     assert.equal(traversalResp.result.isError, true);
   } finally {
     await client.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5 });
   }
 });

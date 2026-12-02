@@ -61,14 +61,27 @@ const STAGE_LABELS = {
   queued: "排队等待",
   waiting_cwd_lock: "等待同目录写锁",
   starting: "正在启动",
+  reasoning: "模型深度思考",
   executing: "执行中",
+  "running:command_execution": "执行本地命令",
+  "running:file_change": "修改工作区文件",
+  "running:mcp_tool_call": "调用工具",
   finalizing: "生成回执",
   completed: "已完成",
   resolved_by_antigravity: "已由 Antigravity 自动解决",
-  stalled: "无进度卡死",
-  timed_out: "执行超时",
+  stalled: "无进展超时",
+  timed_out: "总时长超时",
   cancelled: "已取消",
   interrupted: "服务重启中断",
+};
+
+const ACTIVITY_SIGNAL_LABELS = {
+  queued: "入队等待",
+  started: "进程已启动",
+  stdout_event: "有效协议日志",
+  stderr_progress: "有效进度输出",
+  workspace_file: "工作区文件修改",
+  process_cpu: "进程树 CPU 活跃",
 };
 
 const SEVERITY_LABELS = {
@@ -92,8 +105,22 @@ function labelTimelineEvent(evt) {
 
 function labelStage(stage) {
   if (!stage) return "-";
+  if (STAGE_LABELS[stage]) return STAGE_LABELS[stage];
   if (stage.startsWith("running:")) return `执行中（${stage.slice(8)}）`;
-  return STAGE_LABELS[stage] || BLOCKER_LABELS[stage] || stage;
+  return BLOCKER_LABELS[stage] || stage;
+}
+
+function labelActivitySignal(signal) {
+  if (!signal) return "-";
+  return ACTIVITY_SIGNAL_LABELS[signal] || signal;
+}
+
+function formatThreshold(sec) {
+  const n = Number(sec || 0);
+  if (n <= 0) return "不限";
+  if (n % 60 === 0) return `${n / 60}m`;
+  if (n >= 60) return `${(n / 60).toFixed(1)}m`;
+  return `${n}s`;
 }
 
 function labelKind(kind) {
@@ -538,8 +565,32 @@ function renderDetailBody(detail) {
       </div>`;
     } else if (t.status === "running" || t.status === "queued") {
       receiptHtml = `<div class="panel">
-        <div class="panel-title">实时执行进度</div>
-        <div>当前阶段：<strong>${escapeHtml(labelStage(t.current_stage))}</strong> · 已捕获事件：<strong>${t.event_count || 0}</strong> · 最近活跃：${escapeHtml(formatTimeShort(t.last_activity_at))}</div>
+        <div class="panel-title">
+          <span>实时执行与多信号活性监视</span>
+          <span style="color:var(--ok-fg)">${escapeHtml(labelActivitySignal(t.activity_signal))}</span>
+        </div>
+        <div class="signal-grid">
+          <div class="signal-card">
+            <div class="signal-label">当前阶段</div>
+            <div class="signal-value">${escapeHtml(labelStage(t.current_stage))}</div>
+          </div>
+          <div class="signal-card ${t.last_log_activity_at ? "active" : ""}">
+            <div class="signal-label">最近有效日志</div>
+            <div class="signal-value mono">${escapeHtml(formatTimeShort(t.last_log_activity_at))}</div>
+          </div>
+          <div class="signal-card ${t.last_file_activity_at ? "active" : ""}">
+            <div class="signal-label">最近文件修改</div>
+            <div class="signal-value mono">${escapeHtml(formatTimeShort(t.last_file_activity_at))}</div>
+          </div>
+          <div class="signal-card ${t.last_process_activity_at ? "active" : ""}">
+            <div class="signal-label">CPU 复核活跃</div>
+            <div class="signal-value mono">${escapeHtml(formatTimeShort(t.last_process_activity_at))}</div>
+          </div>
+          <div class="signal-card">
+            <div class="signal-label">已捕获事件 / 最近活跃</div>
+            <div class="signal-value mono">${t.event_count || 0} · ${escapeHtml(formatTimeShort(t.last_activity_at))}</div>
+          </div>
+        </div>
       </div>`;
     }
 
@@ -573,6 +624,8 @@ function renderDetailBody(detail) {
         <div class="kv-item"><div class="kv-k">Model / Effort</div><div class="kv-v">${escapeHtml(t.model)} · ${escapeHtml(t.reasoning_effort)}</div></div>
         <div class="kv-item"><div class="kv-k">Sandbox / Worktree</div><div class="kv-v">${escapeHtml(t.sandbox)}${t.worktree ? " · worktree" : ""}</div></div>
         <div class="kv-item"><div class="kv-k">耗时 / 退出码</div><div class="kv-v">${escapeHtml(formatDuration(t.duration_sec))} · code ${t.exit_code ?? "-"}</div></div>
+        <div class="kv-item"><div class="kv-k">最近活性来源</div><div class="kv-v">${escapeHtml(labelActivitySignal(t.activity_signal))}</div></div>
+        <div class="kv-item"><div class="kv-k">日志 / 文件 / CPU 活性</div><div class="kv-v">${escapeHtml(formatTimeShort(t.last_log_activity_at))} / ${escapeHtml(formatTimeShort(t.last_file_activity_at))} / ${escapeHtml(formatTimeShort(t.last_process_activity_at))}</div></div>
         <div class="kv-item"><div class="kv-k">工作目录</div><div class="kv-v">${escapeHtml(t.cwd)}</div></div>
       </div>
     </div>`;
@@ -769,13 +822,15 @@ function renderModal() {
             <input id="setMaxConc" type="number" min="1" max="8" value="${escapeHtml(s.max_concurrency ?? 2)}" />
           </div>
           <div class="field">
-            <label>无进度卡死阈值 (秒)</label>
-            <input id="setStallSec" type="number" min="30" max="1800" value="${escapeHtml(s.stall_timeout_seconds ?? 180)}" />
+            <label>无进展熔断基础阈值 (60-3600 秒)</label>
+            <input id="setStallSec" type="number" min="60" max="3600" value="${escapeHtml(Math.max(60, Number(s.stall_timeout_seconds ?? 600)))}" />
           </div>
         </div>
+        <div class="field-hint">持续无有效日志、无工作区文件改动时进入复核；high/xhigh 深度思考与长命令自动追加 2~5 分钟宽限，并二次复核进程树 CPU 增量以防误杀。</div>
         <div class="field">
-          <label>单任务硬超时上限 (秒)</label>
-          <input id="setHardSec" type="number" min="60" max="3600" value="${escapeHtml(s.default_timeout_seconds ?? 600)}" />
+          <label>单任务总时长上限 (秒，0 = 不限制)</label>
+          <input id="setHardSec" type="number" min="0" value="${escapeHtml(s.default_timeout_seconds ?? 0)}" />
+          <div class="field-hint">默认 0（不限制总时长），大型复杂任务只要持续有进展就会一直跑完；填写正数则额外启用总时长硬上限。</div>
         </div>
         <div class="field">
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
@@ -919,9 +974,9 @@ function renderConsole(dash) {
         <div class="kpi-sub">平均 ${formatDuration(m.avg_duration_sec)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">并发水位 / 卡死阈值</div>
+        <div class="kpi-label">并发水位 / 活性熔断</div>
         <div class="kpi-value">${s.running_count || 0}/${s.max_concurrency || 2}</div>
-        <div class="kpi-sub">静默 ${s.stall_timeout_seconds || 180}s 熔断</div>
+        <div class="kpi-sub">无进展 ${escapeHtml(formatThreshold(s.stall_timeout_seconds ?? 600))} · ${Number(s.default_timeout_seconds || 0) > 0 ? `总上限 ${escapeHtml(formatThreshold(s.default_timeout_seconds))}` : "总时长不限"}</div>
       </div>
     </section>
 
@@ -1207,7 +1262,8 @@ document.addEventListener("click", async (ev) => {
   } else if (action === "submit-settings") {
     const max_concurrency = Number(document.getElementById("setMaxConc")?.value);
     const stall_timeout_seconds = Number(document.getElementById("setStallSec")?.value);
-    const default_timeout_seconds = Number(document.getElementById("setHardSec")?.value);
+    const hardRaw = document.getElementById("setHardSec")?.value?.trim();
+    const default_timeout_seconds = hardRaw === "" || hardRaw === undefined ? 0 : Number(hardRaw);
     const auto_recovery_enabled = Boolean(document.getElementById("setAutoRec")?.checked);
     const res = await callServer("app_update_scheduler", {
       max_concurrency,

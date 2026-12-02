@@ -12,13 +12,15 @@
  *   entrypoints and app-only management tools for real-time visual monitoring and control.
  */
 
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { createActivityWatchdog, createWorkspaceMonitor, sampleProcessTree, stderrProgressKey } from "./codex-activity.mjs";
 import { codexInvocation, diagnoseCodexLaunch, getCodexCli, invalidateCodexCli } from "./codex-cli.mjs";
 
 const SERVER_NAME = "codex-bridge";
@@ -43,10 +45,34 @@ const DEFAULT_REASONING_EFFORT = process.env.CODEX_BRIDGE_REASONING_EFFORT || "h
 const DEFAULT_SANDBOX = process.env.CODEX_BRIDGE_SANDBOX || "workspace-write";
 const DEFAULT_PROFILE = process.env.CODEX_BRIDGE_PROFILE || "";
 const DEFAULT_REMOTE = process.env.CODEX_BRIDGE_REMOTE || "";
-const DEFAULT_TIMEOUT_SEC = Number(process.env.CODEX_BRIDGE_TIMEOUT_SEC || 600);
-const DEFAULT_STALL_TIMEOUT_SEC = Number(process.env.CODEX_BRIDGE_STALL_TIMEOUT_SEC || 180);
+const MAX_TIMEOUT_SEC = Math.floor(2 ** 31 / 1000);
+const MIN_STALL_SEC = 60;
+const MAX_STALL_SEC = 3600;
+const SETTINGS_VERSION = 2;
+const DEFAULT_TIMEOUT_SEC = configuredSeconds(process.env.CODEX_BRIDGE_TIMEOUT_SEC, 0, MAX_TIMEOUT_SEC) ?? 0;
+const DEFAULT_STALL_TIMEOUT_SEC = configuredSeconds(process.env.CODEX_BRIDGE_STALL_TIMEOUT_SEC, MIN_STALL_SEC, MAX_STALL_SEC) ?? 600;
 const DEFAULT_MAX_CONCURRENCY = Math.max(1, Number(process.env.CODEX_BRIDGE_MAX_CONCURRENCY || 2));
 const MAX_STORED_TASKS = 120;
+
+function configuredSeconds(value, minimum, maximum) {
+  if (typeof value !== "number" && (typeof value !== "string" || value.trim() === "")) return undefined;
+  const seconds = Number(value);
+  return Number.isInteger(seconds) && seconds >= minimum && seconds <= maximum ? seconds : undefined;
+}
+
+function readTimeoutArgument(value, name, minimum, maximum) {
+  if (value === undefined) return undefined;
+  const seconds = configuredSeconds(value, minimum, maximum);
+  if (seconds === undefined) throw new Error(`${name} 必须为 ${minimum} 到 ${maximum} 之间的整数。`);
+  return seconds;
+}
+
+function readTaskTimeouts(params) {
+  return {
+    timeoutSeconds: readTimeoutArgument(params.timeout_seconds, "timeout_seconds", 0, MAX_TIMEOUT_SEC),
+    stallTimeoutSeconds: readTimeoutArgument(params.stall_timeout_seconds, "stall_timeout_seconds", MIN_STALL_SEC, MAX_STALL_SEC),
+  };
+}
 
 const EXECUTION_CONTRACT = [
   "",
@@ -54,6 +80,8 @@ const EXECUTION_CONTRACT = [
   "- 请全程使用简体中文进行过程说明、日志输出（agent_message）以及最终回执中的所有描述字段（summary、checks[].note、blockers 等）；代码标识符、文件路径与命令保持原样。",
   "- 直接在磁盘上修改或创建文件；严禁在最终回执中粘贴文件全文或大段代码。",
   "- 结束前必须执行相关构建、lint 或测试验证，并将每条命令与结果如实写入 checks。",
+  "- 构建、lint 和单元测试仅使用本机既有环境。若目标运行环境位于远端服务器，或本机缺少所需的特定依赖版本，严禁自行联网下载或安装大体积依赖包、临时 wheel 包来模拟目标环境。",
+  "- 确有必要的网络请求遇到超时、SSL 或代理错误时，同一目标最多重试 1 次。不同的命令、工具和下载方式共用该重试额度。重试失败后立即停止，在 checks 或 blockers 中如实记录失败及受影响的验收项，并交回验收。",
   "- 最终输出必须严格为符合 output-schema 的合法 JSON，表述客观精炼，禁止免责声明、防御性措辞与泛泛建议。",
 ].join("\n");
 
@@ -147,6 +175,7 @@ function deriveTitle(text, fallback) {
 // ---------------------------------------------------------------------------
 
 const state = {
+  settings_version: SETTINGS_VERSION,
   settings: {
     max_concurrency: DEFAULT_MAX_CONCURRENCY,
     stall_timeout_seconds: DEFAULT_STALL_TIMEOUT_SEC,
@@ -157,21 +186,29 @@ const state = {
 };
 
 // Runtime-only maps for live processes and queue runners
-const runtimeJobs = new Map(); // taskId -> { child, cancel, execFn, waitPromise, resolveWait }
+const runtimeJobs = new Map(); // taskId -> { stop, execFn, waitPromise, resolveWait }
 const pendingQueue = []; // array of taskIds waiting for concurrency/cwd slot
 const activeCwdLocks = new Map(); // cwdKey -> taskId
 let runningCount = 0;
 let lastPersistMs = 0;
+let shuttingDown = false;
 
 function loadPersistedState() {
   const filePath = getStateFilePath();
   if (!fs.existsSync(filePath)) return;
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const legacy = !(parsed.settings_version >= SETTINGS_VERSION);
     if (parsed.settings && typeof parsed.settings === "object") {
+      const saved = parsed.settings;
+      const hard = configuredSeconds(saved.default_timeout_seconds, 0, MAX_TIMEOUT_SEC);
+      // Older installations accepted stall settings down to 30 seconds.
+      const stall = configuredSeconds(saved.stall_timeout_seconds, 30, MAX_STALL_SEC);
       state.settings = {
         ...state.settings,
-        ...parsed.settings,
+        ...saved,
+        default_timeout_seconds: legacy && hard === 600 ? DEFAULT_TIMEOUT_SEC : hard ?? DEFAULT_TIMEOUT_SEC,
+        stall_timeout_seconds: legacy && stall === 180 ? DEFAULT_STALL_TIMEOUT_SEC : stall ?? DEFAULT_STALL_TIMEOUT_SEC,
       };
     }
     if (Array.isArray(parsed.tasks)) {
@@ -199,6 +236,7 @@ function loadPersistedState() {
         return t;
       });
     }
+    if (legacy) persistState(true);
   } catch (err) {
     process.stderr.write(`[codex-bridge] Failed to load state.json: ${err.message}\n`);
   }
@@ -229,6 +267,17 @@ function persistState(force = false) {
 
 function findTask(taskId) {
   return state.tasks.find((t) => t.id === taskId) || null;
+}
+
+function taskActivityFields(task) {
+  return {
+    last_log_activity_at: task.last_log_activity_at ?? null,
+    last_file_activity_at: task.last_file_activity_at ?? null,
+    last_process_activity_at: task.last_process_activity_at ?? null,
+    last_activity_at: task.last_activity_at ?? null,
+    activity_signal: task.activity_signal ?? null,
+    stall_reason: task.stall_reason ?? null,
+  };
 }
 
 function addTimeline(task, event, detail) {
@@ -267,6 +316,11 @@ function createTaskRecord(init) {
     created_at: nowIso,
     started_at: null,
     last_activity_at: nowIso,
+    last_log_activity_at: null,
+    last_file_activity_at: null,
+    last_process_activity_at: null,
+    activity_signal: "queued",
+    stall_reason: null,
     finished_at: null,
     duration_sec: 0,
     exit_code: null,
@@ -285,7 +339,7 @@ function createTaskRecord(init) {
   return task;
 }
 
-function classifyBlocker({ timedOut, stalled, exitCode, errors, result, launchBlocker }) {
+function classifyBlocker({ timedOut, stallReason, exitCode, errors, result, launchBlocker }) {
   const joined = [
     ...(errors || []),
     ...(result?.blockers || []),
@@ -294,10 +348,10 @@ function classifyBlocker({ timedOut, stalled, exitCode, errors, result, launchBl
     .join(" \n ")
     .toLowerCase();
 
-  if (stalled) {
+  if (stallReason) {
     return {
       type: "stalled",
-      detail: "Codex 在静默超时阈值内无任何进展输出，已触发卡死熔断。",
+      detail: stallReason,
       hint: "请先调用 codex_read_log 查看尾部日志；若任务过大，拆分为更小的原子子任务，或携带已有 session_id 缩小范围（可降档至 medium）后用 codex_resume 续跑。",
     };
   }
@@ -373,6 +427,7 @@ function classifyBlocker({ timedOut, stalled, exitCode, errors, result, launchBl
 }
 
 function scheduleNext() {
+  if (shuttingDown) return;
   const maxConc = Math.max(1, Number(state.settings.max_concurrency || DEFAULT_MAX_CONCURRENCY));
   if (runningCount >= maxConc) return;
 
@@ -409,6 +464,7 @@ function scheduleNext() {
     task.current_stage = "starting";
     task.started_at = new Date().toISOString();
     task.last_activity_at = task.started_at;
+    task.activity_signal = "started";
     addTimeline(task, "started", `已启动执行（${task.model} · ${task.reasoning_effort}）`);
     persistState(true);
 
@@ -445,7 +501,7 @@ function enqueueTask(task, execFn) {
     resolveWait = res;
   });
   runtimeJobs.set(task.id, {
-    child: null,
+    stop: null,
     cancelled: false,
     execFn,
     waitPromise,
@@ -492,16 +548,7 @@ function cancelTaskById(taskId, reason = "由用户或调度器中止") {
   if (job) {
     job.cancelled = true;
     job.cancelReason = reason;
-    if (job.child && !job.child.killed) {
-      try {
-        job.child.kill("SIGTERM");
-        setTimeout(() => {
-          if (job.child && !job.child.killed) job.child.kill("SIGKILL");
-        }, 2500).unref();
-      } catch {
-        // Ignore kill error
-      }
-    }
+    job.stop?.();
   }
   addTimeline(task, "cancelling", reason);
   persistState(true);
@@ -533,6 +580,7 @@ async function runCodexSubprocess({
     persistState(true);
 
     const logStream = fs.createWriteStream(logPath, { encoding: "utf8" });
+    logStream.on("error", (err) => process.stderr.write(`[codex-bridge] 写入任务日志失败：${err.message}\n`));
     logStream.write(
       `# codex-bridge task ${task.id}\n# bin: ${codexBin}\n# cwd: ${cwd}\n# args: ${JSON.stringify(args)}\n\n`
     );
@@ -544,7 +592,7 @@ async function runCodexSubprocess({
         ok: false,
         exitCode: -1,
         timedOut: false,
-        stalled: false,
+        stallReason: null,
         cancelled: job.cancelled,
         cancelReason: job.cancelReason,
         durationSec: Number(((Date.now() - startMs) / 1000).toFixed(2)),
@@ -562,124 +610,224 @@ async function runCodexSubprocess({
       return;
     }
 
+    const workspaceStartedAt = Date.now();
     let child;
     try {
       const invocation = codexInvocation(codexBin, args, env);
-      child = spawn(invocation.file, invocation.args, { ...invocation.options, cwd });
+      child = spawn(invocation.file, invocation.args, { ...invocation.options, cwd, detached: process.platform !== "win32" });
     } catch (err) {
       invalidateCodexCli(cli);
       finishBeforeSpawn(diagnoseCodexLaunch(codexBin, { error: err, cwd }), err.message);
       return;
     }
 
-    job.child = child;
-
     let sessionId = task.session_id || null;
     let usage = null;
     const errors = [];
     let timedOut = false;
-    let stalled = false;
+    let stallReason = null;
     let stdoutBuf = "";
     let stderrBuf = "";
     const stderrTail = [];
     let launchBlocker = null;
 
-    const effectiveTimeoutMs =
-      Math.max(10, Number(timeoutSeconds || state.settings.default_timeout_seconds || DEFAULT_TIMEOUT_SEC)) * 1000;
-    const effectiveStallMs =
-      Math.max(15, Number(stallTimeoutSeconds || state.settings.stall_timeout_seconds || DEFAULT_STALL_TIMEOUT_SEC)) *
-      1000;
+    const hardSeconds = timeoutSeconds ?? state.settings.default_timeout_seconds;
+    const stallMs = (stallTimeoutSeconds ?? state.settings.stall_timeout_seconds) * 1000;
+    const abortProbe = new AbortController();
+    const commands = new Set();
+    const recentItems = new Map();
+    const recentStderr = new Set();
+    let terminating = false;
+    let monitoring = true;
+    let hardTimer;
+    let escalation;
+    let termination;
+    let turnStarted = false;
+    let turnFinished = false;
 
-    function killChild() {
+    const watchdog = createActivityWatchdog({
+      stallMs,
+      effort: task.reasoning_effort,
+      now: () => performance.now(),
+      stage: () => task.current_stage,
+      sampleCpu: () => sampleProcessTree(child.pid, abortProbe.signal),
+      onStall(reason) {
+        stallReason = task.stall_reason = reason;
+        errors.push(reason);
+        task.current_stage = "stalled";
+        addTimeline(task, "stalled", reason);
+        stopChild();
+        persistState(true);
+      },
+      onActivity(signal) {
+        const at = new Date().toISOString();
+        task.last_activity_at = at;
+        task.activity_signal = signal;
+        if (signal === "workspace_file") task.last_file_activity_at = at;
+        else if (signal === "process_cpu") task.last_process_activity_at = at;
+        else task.last_log_activity_at = at;
+        task.duration_sec = Number(((Date.now() - startMs) / 1000).toFixed(2));
+        persistState(false);
+      },
+    });
+    const workspace = createWorkspaceMonitor(cwd, {
+      dataDir: path.resolve(resolveDataDir()),
+      startedAt: workspaceStartedAt,
+      onActivity: () => watchdog.touch("workspace_file"),
+    });
+    function pollWorkspace() {
+      return workspace.poll()?.catch((err) => {
+        if (monitoring) logStream.write(`[bridge] 工作区活性检查失败：${err.message}\n`);
+      });
+    }
+    pollWorkspace();
+    const monitorTimer = setInterval(() => {
+      const scan = pollWorkspace();
+      void watchdog.check(async () => {
+        let finish;
+        const deadline = new Promise((resolve) => { finish = resolve; });
+        const timer = setTimeout(finish, 3000).unref();
+        abortProbe.signal.addEventListener("abort", finish, { once: true });
+        try {
+          await Promise.race([scan, deadline]);
+        } finally {
+          clearTimeout(timer);
+          abortProbe.signal.removeEventListener("abort", finish);
+        }
+      });
+    }, 2000).unref();
+
+    function stopMonitoring() {
+      if (!monitoring) return;
+      monitoring = false;
+      clearTimeout(hardTimer);
+      clearInterval(monitorTimer);
+      abortProbe.abort();
+      watchdog.stop();
+      void workspace.stop().catch((err) => {
+        if (!logStream.writableEnded) logStream.write(`[bridge] 关闭工作区活性检查失败：${err.message}\n`);
+      });
+    }
+
+    function signalGroup(signal) {
+      if (!child.pid) return;
       try {
-        child.kill("SIGTERM");
-        setTimeout(() => {
-          if (!child.killed) child.kill("SIGKILL");
-        }, 3000).unref();
-      } catch {
-        // Ignore
+        process.kill(-child.pid, signal);
+      } catch (err) {
+        if (err.code !== "ESRCH") child.kill(signal);
       }
     }
 
-    const hardTimer = setTimeout(() => {
+    function stopChild() {
+      if (terminating) return;
+      terminating = true;
+      stopMonitoring();
+      if (!child.pid) return;
+      // On POSIX the detached leader owns a process group. On Windows taskkill also
+      // terminates descendants of a batch launcher or a still-running compiler.
+      if (process.platform === "win32") {
+        const taskkill = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+        termination = new Promise((done) => {
+          execFile(taskkill, ["/pid", String(child.pid), "/t", "/f"], { timeout: 5000, windowsHide: true }, (err) => {
+            if (err && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+            child.stdout.destroy();
+            child.stderr.destroy();
+            done();
+          });
+        });
+      } else {
+        signalGroup("SIGTERM");
+        escalation = setTimeout(() => {
+          signalGroup("SIGKILL");
+          child.stdout.destroy();
+          child.stderr.destroy();
+        }, 2500).unref();
+      }
+    }
+    job.stop = stopChild;
+
+    if (hardSeconds > 0) hardTimer = setTimeout(() => {
       timedOut = true;
-      errors.push(`Codex 执行超过硬超时上限（${Math.round(effectiveTimeoutMs / 1000)} 秒）。`);
+      errors.push(`Codex 执行超过硬超时上限（${hardSeconds} 秒）。`);
       task.current_stage = "timed_out";
-      addTimeline(task, "timeout", `超出 ${Math.round(effectiveTimeoutMs / 1000)} 秒上限`);
+      addTimeline(task, "timeout", `超出 ${hardSeconds} 秒上限`);
+      stopChild();
       persistState(true);
-      killChild();
-    }, effectiveTimeoutMs);
-    hardTimer.unref();
-
-    let stallTimer = null;
-    function resetStallTimer() {
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        stalled = true;
-        errors.push(
-          `Codex 连续 ${Math.round(effectiveStallMs / 1000)} 秒无任何进展，已自动熔断。`
-        );
-        task.current_stage = "stalled";
-        addTimeline(task, "stalled", `连续 ${Math.round(effectiveStallMs / 1000)} 秒无进展输出`);
-        persistState(true);
-        killChild();
-      }, effectiveStallMs);
-      stallTimer.unref();
-    }
-    resetStallTimer();
-
-    function touchActivity(stage) {
-      task.last_activity_at = new Date().toISOString();
-      task.duration_sec = Number(((Date.now() - startMs) / 1000).toFixed(2));
-      if (stage) task.current_stage = stage;
-      resetStallTimer();
-      persistState(false);
-    }
+    }, hardSeconds * 1000).unref();
 
     function processJsonlLine(line) {
       const trimmed = line.trim();
       if (!trimmed) return;
       logStream.write(`[stdout] ${trimmed}\n`);
-      task.event_count = (task.event_count || 0) + 1;
-
+      let evt;
       try {
-        const evt = JSON.parse(trimmed);
-        if (evt.type === "thread.started" && evt.thread_id) {
+        evt = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      let phase = turnFinished ? "finalizing" : "reasoning";
+      switch (evt?.type) {
+        case "thread.started":
+          if (typeof evt.thread_id !== "string" || !evt.thread_id || task.event_count > 0 && sessionId === evt.thread_id) return;
           sessionId = evt.thread_id;
           task.session_id = sessionId;
           addTimeline(task, "session", `已建立会话 ${sessionId}`);
-          touchActivity("executing");
-        } else {
-          if (!sessionId && typeof evt.thread_id === "string") {
-            sessionId = evt.thread_id;
-            task.session_id = sessionId;
-          } else if (!sessionId && typeof evt.session_id === "string") {
-            sessionId = evt.session_id;
-            task.session_id = sessionId;
+          break;
+        case "turn.started":
+          if (turnStarted && !turnFinished) return;
+          turnStarted = true;
+          turnFinished = false;
+          phase = "reasoning";
+          break;
+        case "item.started":
+        case "item.updated":
+        case "item.completed": {
+          const item = evt.item;
+          if (!item || typeof item.type !== "string") return;
+          const key = item.id ?? item.type;
+          const eventKey = item.id != null && evt.type !== "item.updated" ? evt.type
+            : crypto.createHash("sha256").update(trimmed).digest("hex");
+          if (recentItems.get(key) === eventKey) return;
+          recentItems.delete(key);
+          recentItems.set(key, eventKey);
+          if (recentItems.size > 128) recentItems.delete(recentItems.keys().next().value);
+          if (item.type === "command_execution") {
+            if (evt.type === "item.started" || evt.type === "item.updated" && item.status === "in_progress") commands.add(key);
+            else if (evt.type === "item.completed" || item.status === "completed" || item.status === "failed") commands.delete(key);
           }
-          if (evt.type === "item.started") {
-            const itemType = evt.item?.type || "step";
-            touchActivity(`running:${itemType}`);
-          } else if (evt.type === "item.completed") {
-            touchActivity("executing");
-          } else if (evt.type === "turn.completed" && evt.usage) {
+          if (!turnFinished && evt.type !== "item.completed" && item.type !== "reasoning") phase = `running:${item.type}`;
+          break;
+        }
+        case "turn.completed":
+          if (turnFinished) return;
+          turnFinished = true;
+          commands.clear();
+          phase = "finalizing";
+          if (evt.usage) {
             usage = evt.usage;
             task.usage = usage;
-            touchActivity("finalizing");
-          } else {
-            touchActivity("executing");
           }
-        }
-        if (evt.type === "error" && evt.message) {
-          errors.push(String(evt.message));
-        }
-        if (evt.type === "turn.failed") {
-          const msg = evt.error?.message || evt.message || "Codex turn failed";
-          errors.push(String(msg));
-        }
-      } catch {
-        touchActivity("executing");
+          break;
+        case "turn.failed":
+          if (turnFinished) return;
+          turnFinished = true;
+          commands.clear();
+          phase = "finalizing";
+          errors.push(String(evt.error?.message || evt.message || "Codex turn failed"));
+          break;
+        case "error":
+          if (evt.message && stderrProgressKey(String(evt.message))) errors.push(String(evt.message));
+          return;
+        default:
+          return;
       }
+      const eventSession = evt.thread_id || evt.session_id;
+      if (!sessionId && typeof eventSession === "string") {
+        sessionId = task.session_id = eventSession;
+      }
+      task.event_count = (task.event_count || 0) + 1;
+      if (monitoring) task.current_stage = commands.size ? "running:command_execution" : phase;
+      watchdog.touch("stdout_event");
     }
 
     child.stdout.setEncoding("utf8");
@@ -696,19 +844,19 @@ async function runCodexSubprocess({
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       logStream.write(`[stderr] ${chunk}`);
-      const lines = (stderrBuf + chunk).split(/\r?\n/);
+      const lines = (stderrBuf + chunk).split(/[\r\n]+/);
       stderrBuf = lines.pop().slice(-8192);
-      for (const line of lines) {
-        if (keepStderrLine(line)) touchActivity();
-      }
+      for (const line of lines) processStderrLine(line);
     });
 
-    function keepStderrLine(line) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.includes("could not create PATH aliases")) return false;
-      stderrTail.push(trimmed.slice(-8192));
+    function processStderrLine(line) {
+      const key = stderrProgressKey(line);
+      if (!key || recentStderr.has(key)) return;
+      recentStderr.add(key);
+      if (recentStderr.size > 128) recentStderr.delete(recentStderr.values().next().value);
+      stderrTail.push(line.trim().slice(-8192));
       if (stderrTail.length > 14) stderrTail.shift();
-      return true;
+      watchdog.touch("stderr_progress");
     }
 
     child.stdin.on("error", (err) => {
@@ -724,13 +872,16 @@ async function runCodexSubprocess({
       errors.push(launchBlocker?.detail || `Codex CLI 进程错误：${err.message}`);
     });
 
-    child.on("close", (code) => {
-      clearTimeout(hardTimer);
-      if (stallTimer) clearTimeout(stallTimer);
+    child.on("close", async (code) => {
+      clearTimeout(escalation);
+      if (terminating && process.platform !== "win32") signalGroup("SIGKILL");
       if (stdoutBuf.trim()) {
         processJsonlLine(stdoutBuf);
       }
-      keepStderrLine(stderrBuf);
+      processStderrLine(stderrBuf);
+      stopMonitoring();
+      job.stop = null;
+      await termination;
       logStream.end();
 
       let lastMessageRaw = "";
@@ -762,10 +913,10 @@ async function runCodexSubprocess({
       }
 
       resolve({
-        ok: code === 0 && !timedOut && !stalled && !job.cancelled,
+        ok: code === 0 && !timedOut && !stallReason && !job.cancelled,
         exitCode: code ?? -1,
         timedOut,
-        stalled,
+        stallReason,
         cancelled: Boolean(job.cancelled),
         cancelReason: job.cancelReason || null,
         durationSec: Number(((Date.now() - startMs) / 1000).toFixed(2)),
@@ -804,7 +955,6 @@ function tempReceiptFile(prefix) {
 function finalizeTaskRecord(task, run, { parsedReceipt, isReview, includeDiffStat }) {
   const nowIso = new Date().toISOString();
   task.finished_at = nowIso;
-  task.last_activity_at = nowIso;
   task.duration_sec = run.durationSec;
   task.exit_code = run.exitCode;
   if (run.sessionId) task.session_id = run.sessionId;
@@ -817,7 +967,7 @@ function finalizeTaskRecord(task, run, { parsedReceipt, isReview, includeDiffSta
   }
   task.git = includeDiffStat ? collectGitSnapshot(task.cwd) : null;
 
-  if (run.cancelled) {
+  if (run.cancelled && !run.timedOut && !run.stallReason) {
     task.status = "cancelled";
     task.current_stage = "cancelled";
     task.blocker_type = null;
@@ -832,7 +982,7 @@ function finalizeTaskRecord(task, run, { parsedReceipt, isReview, includeDiffSta
       ? null
       : classifyBlocker({
           timedOut: run.timedOut,
-          stalled: run.stalled,
+          stallReason: run.stallReason,
           exitCode: run.exitCode,
           errors: task.errors,
           launchBlocker: run.launchBlocker,
@@ -840,7 +990,7 @@ function finalizeTaskRecord(task, run, { parsedReceipt, isReview, includeDiffSta
         })
     : classifyBlocker({
         timedOut: run.timedOut,
-        stalled: run.stalled,
+        stallReason: run.stallReason,
         exitCode: run.exitCode,
         errors: task.errors,
         launchBlocker: run.launchBlocker,
@@ -870,6 +1020,8 @@ function buildTaskCompactPayload(task) {
     ok: task.status === "done" || task.status === "resolved",
     task_id: task.id,
     status: task.status,
+    current_stage: task.current_stage,
+    ...taskActivityFields(task),
     session_id: task.session_id,
     model: task.model,
     reasoning_effort: task.reasoning_effort,
@@ -904,6 +1056,7 @@ async function handleCodexRun(params) {
   if (!params.task || typeof params.task !== "string" || !params.task.trim()) {
     throw new Error("`task` must be a non-empty instruction string.");
   }
+  const timeouts = readTaskTimeouts(params);
 
   const model = params.model || DEFAULT_MODEL;
   const reasoningEffort = params.reasoning_effort || DEFAULT_REASONING_EFFORT;
@@ -956,8 +1109,7 @@ async function handleCodexRun(params) {
       stdinText: prompt,
       cwd,
       outputFilePath: outputFile,
-      timeoutSeconds: params.timeout_seconds,
-      stallTimeoutSeconds: params.stall_timeout_seconds,
+      ...timeouts,
     });
 
     finalizeTaskRecord(t, run, {
@@ -991,6 +1143,7 @@ async function handleCodexResume(params) {
   if (!params.instruction || typeof params.instruction !== "string" || !params.instruction.trim()) {
     throw new Error("`instruction` must be a non-empty follow-up string.");
   }
+  const timeouts = readTaskTimeouts(params);
 
   const parentTask = params.session_id
     ? state.tasks.find((t) => t.session_id === params.session_id)
@@ -1047,8 +1200,7 @@ async function handleCodexResume(params) {
       stdinText: prompt,
       cwd,
       outputFilePath: outputFile,
-      timeoutSeconds: params.timeout_seconds,
-      stallTimeoutSeconds: params.stall_timeout_seconds,
+      ...timeouts,
     });
 
     finalizeTaskRecord(t, run, {
@@ -1075,6 +1227,7 @@ async function handleCodexResume(params) {
 
 async function handleCodexReview(params) {
   const cwd = validateCwd(params.cwd);
+  const timeouts = readTaskTimeouts(params);
   const model = params.model || DEFAULT_MODEL;
   const reasoningEffort = params.reasoning_effort || DEFAULT_REASONING_EFFORT;
   const remote = params.remote || DEFAULT_REMOTE;
@@ -1132,8 +1285,7 @@ async function handleCodexReview(params) {
       stdinText,
       cwd,
       outputFilePath: outputFile,
-      timeoutSeconds: params.timeout_seconds || 300,
-      stallTimeoutSeconds: params.stall_timeout_seconds,
+      ...timeouts,
     });
 
     finalizeTaskRecord(t, run, {
@@ -1203,6 +1355,7 @@ function handleCodexStatus(params) {
       queued_count: pendingQueue.length,
       max_concurrency: state.settings.max_concurrency,
       stall_timeout_seconds: state.settings.stall_timeout_seconds,
+      default_timeout_seconds: state.settings.default_timeout_seconds,
       active_cwd_locks: Array.from(activeCwdLocks.keys()),
     },
     counts: computeStatusCounts(),
@@ -1321,7 +1474,7 @@ function summarizeTaskForList(t) {
     worktree: t.worktree,
     created_at: t.created_at,
     started_at: t.started_at,
-    last_activity_at: t.last_activity_at,
+    ...taskActivityFields(t),
     finished_at: t.finished_at,
     duration_sec: nowSec,
     event_count: t.event_count || 0,
@@ -1413,6 +1566,7 @@ function handleAppGetTaskDetail(params) {
     ok: true,
     task: {
       ...task,
+      ...taskActivityFields(task),
       duration_sec:
         task.status === "running" && task.started_at
           ? Number(((Date.now() - Date.parse(task.started_at)) / 1000).toFixed(1))
@@ -1425,30 +1579,22 @@ function handleAppGetTaskDetail(params) {
 }
 
 function handleAppUpdateScheduler(params) {
+  const settings = { ...state.settings };
   if (params.max_concurrency !== undefined) {
     const val = Number(params.max_concurrency);
     if (!Number.isFinite(val) || val < 1 || val > 8) {
       throw new Error("max_concurrency must be between 1 and 8.");
     }
-    state.settings.max_concurrency = Math.round(val);
+    settings.max_concurrency = Math.round(val);
   }
-  if (params.stall_timeout_seconds !== undefined) {
-    const val = Number(params.stall_timeout_seconds);
-    if (!Number.isFinite(val) || val < 30 || val > 1800) {
-      throw new Error("stall_timeout_seconds must be between 30 and 1800.");
-    }
-    state.settings.stall_timeout_seconds = Math.round(val);
-  }
-  if (params.default_timeout_seconds !== undefined) {
-    const val = Number(params.default_timeout_seconds);
-    if (!Number.isFinite(val) || val < 60 || val > 3600) {
-      throw new Error("default_timeout_seconds must be between 60 and 3600.");
-    }
-    state.settings.default_timeout_seconds = Math.round(val);
-  }
+  const stall = readTimeoutArgument(params.stall_timeout_seconds, "stall_timeout_seconds", MIN_STALL_SEC, MAX_STALL_SEC);
+  const hard = readTimeoutArgument(params.default_timeout_seconds, "default_timeout_seconds", 0, MAX_TIMEOUT_SEC);
+  if (stall !== undefined) settings.stall_timeout_seconds = stall;
+  if (hard !== undefined) settings.default_timeout_seconds = hard;
   if (typeof params.auto_recovery_enabled === "boolean") {
-    state.settings.auto_recovery_enabled = params.auto_recovery_enabled;
+    settings.auto_recovery_enabled = params.auto_recovery_enabled;
   }
+  state.settings = settings;
   persistState(true);
   scheduleNext();
   return {
@@ -1472,6 +1618,15 @@ function handleAppClearFinished() {
 // ---------------------------------------------------------------------------
 // MCP Tool & Resource Definitions
 // ---------------------------------------------------------------------------
+
+const HARD_TIMEOUT_SCHEMA = {
+  type: "integer", minimum: 0, maximum: MAX_TIMEOUT_SEC,
+  description: "任务总时长上限（秒）。0 表示关闭，省略时使用调度器设置。",
+};
+const STALL_TIMEOUT_SCHEMA = {
+  type: "integer", minimum: MIN_STALL_SEC, maximum: MAX_STALL_SEC,
+  description: "无有效日志、文件改动或进程活动的基础观察时间（秒），后续按阶段宽限和复核。省略时使用调度器设置。",
+};
 
 const TOOLS = [
   {
@@ -1560,14 +1715,8 @@ const TOOLS = [
           type: "boolean",
           description: "Include git status --short and git diff --stat in response. Defaults to true.",
         },
-        timeout_seconds: {
-          type: "integer",
-          description: "Hard max runtime in seconds. Defaults to 600.",
-        },
-        stall_timeout_seconds: {
-          type: "integer",
-          description: "Auto-abort as stalled if Codex produces zero progress for this many seconds. Defaults to 180.",
-        },
+        timeout_seconds: HARD_TIMEOUT_SCHEMA,
+        stall_timeout_seconds: STALL_TIMEOUT_SCHEMA,
       },
     },
   },
@@ -1609,14 +1758,8 @@ const TOOLS = [
           type: "boolean",
           description: "Include git status --short and git diff --stat. Defaults to true.",
         },
-        timeout_seconds: {
-          type: "integer",
-          description: "Hard max runtime in seconds. Defaults to 600.",
-        },
-        stall_timeout_seconds: {
-          type: "integer",
-          description: "Auto-abort as stalled after this many silent seconds. Defaults to 180.",
-        },
+        timeout_seconds: HARD_TIMEOUT_SCHEMA,
+        stall_timeout_seconds: STALL_TIMEOUT_SCHEMA,
       },
     },
   },
@@ -1658,10 +1801,8 @@ const TOOLS = [
           type: "boolean",
           description: "Dispatch asynchronously and return task_id immediately. Defaults to false.",
         },
-        timeout_seconds: {
-          type: "integer",
-          description: "Max runtime in seconds. Defaults to 300.",
-        },
+        timeout_seconds: HARD_TIMEOUT_SCHEMA,
+        stall_timeout_seconds: STALL_TIMEOUT_SCHEMA,
       },
     },
   },
@@ -1806,6 +1947,8 @@ const TOOLS = [
         reasoning_effort: { type: "string", enum: ["low", "medium", "high", "xhigh"] },
         sandbox: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"] },
         worktree: { type: "boolean" },
+        timeout_seconds: HARD_TIMEOUT_SCHEMA,
+        stall_timeout_seconds: STALL_TIMEOUT_SCHEMA,
       },
     },
   },
@@ -1822,6 +1965,8 @@ const TOOLS = [
         instruction: { type: "string" },
         cwd: { type: "string" },
         reasoning_effort: { type: "string", enum: ["low", "medium", "high", "xhigh"] },
+        timeout_seconds: HARD_TIMEOUT_SCHEMA,
+        stall_timeout_seconds: STALL_TIMEOUT_SCHEMA,
       },
     },
   },
@@ -1841,15 +1986,18 @@ const TOOLS = [
   },
   {
     name: "app_update_scheduler",
-    description: "App-only: update concurrency limit, stall timeout, or auto-recovery flag.",
+    description: "App-only: update concurrency, timeout settings, or auto-recovery flag.",
     _meta: { ui: { visibility: ["app"] } },
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         max_concurrency: { type: "integer" },
-        stall_timeout_seconds: { type: "integer" },
-        default_timeout_seconds: { type: "integer" },
+        stall_timeout_seconds: STALL_TIMEOUT_SCHEMA,
+        default_timeout_seconds: {
+          ...HARD_TIMEOUT_SCHEMA,
+          description: "调度器的默认任务总时长上限（秒）。默认值 0 表示关闭。",
+        },
         auto_recovery_enabled: { type: "boolean" },
       },
     },
@@ -2076,6 +2224,7 @@ async function runSelfTest() {
     default_model: DEFAULT_MODEL,
     default_reasoning_effort: DEFAULT_REASONING_EFFORT,
     max_concurrency: DEFAULT_MAX_CONCURRENCY,
+    default_timeout_seconds: DEFAULT_TIMEOUT_SEC,
     stall_timeout_seconds: DEFAULT_STALL_TIMEOUT_SEC,
     schemas_present: schemasOk,
     console_ui_ready: consoleUiOk,
@@ -2114,18 +2263,16 @@ function startStdioServer() {
   });
 
   rl.on("close", () => {
+    shuttingDown = true;
     for (const job of runtimeJobs.values()) {
-      if (job.child && !job.child.killed) {
-        try {
-          job.child.kill("SIGTERM");
-        } catch {
-          // Ignore
-        }
-      }
+      job.cancelled = true;
+      job.cancelReason ??= "MCP 服务关闭，任务已中断。";
+      job.stop?.();
     }
     persistState(true);
-    process.exit(0);
   });
+  process.once("SIGINT", () => rl.close());
+  process.once("SIGTERM", () => rl.close());
 }
 
 function isMainModule() {

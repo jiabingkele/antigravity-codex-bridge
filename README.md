@@ -18,7 +18,11 @@
 
 ### 3. 防堵塞自动解决与智能调度（附加规则）
 - **内置并发与目录写锁调度器**：默认 `max_concurrency = 2`；同目录非 `worktree` 写任务自动串行排队防冲突，只读任务或开启 `worktree: true` 的并行任务自动并发执行。
-- **卡死熔断与根因自动分类**：除总超时外，支持**静默无进度超时**（默认 `180s` 无任何进展自动熔断），并自动归类堵塞原因（`stalled` / `timeout` / `rate_limit` / `sandbox_denied` / `missing_dependency` / `test_failure` / `needs_decision` / `auth_error`）。
+- **取消默认 10 分钟硬杀 + 多信号防误判无进展熔断**：
+  - 默认关闭总时长硬超时（`default_timeout_seconds = 0`），大型复杂任务只要持续有真实进展就不会因满 10 分钟被强行中断（按需可显式配置正数作为兜底上限）；
+  - 综合监测**有效 JSONL 协议日志**（过滤 `PATH aliases` / `codex_analytics` 噪声并去重重复 stderr）、**工作区真实文件修改/新增**（异步分片扫描并跳过 `.git`/`node_modules`）与**进程树 CPU 增量**；
+  - 默认基础无进展观察阈值为 **600 秒（10 分钟）**，并对 `high`/`xhigh` 深度推理与耗时较长的本地命令执行自动追加 **2~5 分钟阶段宽限**及 **10~30 秒二次 CPU/文件复核**，既防误杀正常长思考与大构建，又能在真卡死时彻底清理进程树并归类原因（`stalled` / `timeout` / `rate_limit` / `sandbox_denied` / `missing_dependency` / `test_failure` / `needs_decision` / `auth_error`）。
+- **防盲目装包与网络重试空转**：内置执行契约默认要求 Codex 仅使用本机既有环境执行构建与测试，禁止为模拟远端服务器版本而自行外网下载/安装大体积依赖包或临时轮子；必要网络请求遇到超时、SSL 或代理错误时同一目标最多重试 1 次即如实写入回执交回，避免陷入数分钟无效重试。
 - **Antigravity 自动接管闭环**：遇到堵塞或失败时，Antigravity 不会被动把报错丢回给用户，而是自动查日志定位 → 拆分大任务 / 降档重调度 / 修环境后 `codex_resume` 续跑；若连续 2 轮仍未解开，由 **Antigravity 直接接管完成并验收**，同时通过 `codex_mark_resolved` 把自动解堵轨迹写入可视化控制台。
 
 ### 4. 内置 Antigravity 可视化控制台（Codex Console MCP App）
@@ -105,7 +109,7 @@ chmod +x scripts/install.sh
 
 ### Windows 沙箱故障
 
-遇到 `windows sandbox failed: app runtime provisioning service is unavailable` 时，启动 Codex Desktop 后重试。仅在受信任的仓库中，也可在 `mcp_config.json` 的 `env` 中设置 `"CODEX_BRIDGE_SANDBOX": "danger-full-access"`，重启 Antigravity 后重试。
+默认保持 `workspace-write` 隔离保护；仅在受信任仓库遇到 `windows sandbox failed: app runtime provisioning service is unavailable`、或受限令牌导致 Windows 原生 `curl`/Schannel 报 `SEC_E_NO_CREDENTIALS` 且确需该能力时，按需在单次调用中传入 `sandbox: "danger-full-access"`（或启动 Codex Desktop 后重试）。若确实要全局放开，才在 `mcp_config.json` 的 `env` 中设置 `"CODEX_BRIDGE_SANDBOX": "danger-full-access"` 并重启 Antigravity。
 
 ---
 
@@ -144,8 +148,8 @@ codex app-server daemon start
 | `CODEX_BRIDGE_MODEL` | `gpt-6.2-sol` | 默认模型 slug |
 | `CODEX_BRIDGE_REASONING_EFFORT` | `high` | 默认思考深度（`low` / `medium` / `high` / `xhigh`） |
 | `CODEX_BRIDGE_MAX_CONCURRENCY` | `2` | 默认最大并发数（也可在控制台实时调整） |
-| `CODEX_BRIDGE_STALL_TIMEOUT_SEC` | `180` | 无进度静默熔断阈值秒数 |
-| `CODEX_BRIDGE_TIMEOUT_SEC` | `600` | 单任务总超时秒数 |
+| `CODEX_BRIDGE_STALL_TIMEOUT_SEC` | `600` | 基础无进展观察阈值秒数（60~3600；深度推理与长命令自动宽限并做 CPU/文件二次复核） |
+| `CODEX_BRIDGE_TIMEOUT_SEC` | `0` | 单任务总时长硬上限秒数（`0` 表示关闭总时长限制，正数表示开启） |
 | `CODEX_BRIDGE_SANDBOX` | `workspace-write` | 默认 Codex 沙盒策略 |
 | `CODEX_BRIDGE_PROFILE` | *(空)* | 若填写则优先使用 Codex `-p <profile>` |
 | `CODEX_BRIDGE_REMOTE` | *(空)* | 可选 `app-server` 远程/本地地址 |

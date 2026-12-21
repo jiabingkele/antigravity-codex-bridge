@@ -5,11 +5,11 @@
   "author": "jiabingkele",
   "homepage": "https://github.com/jiabingkele/antigravity-codex-bridge",
   "repository": "https://github.com/jiabingkele/antigravity-codex-bridge",
-  "description": "在 Antigravity 中编排本地 OpenAI Codex CLI（默认 gpt-6.2-sol high），内置全中文可视化控制台、防堵塞自动解堵与调度、结构化 JSON 回执、Prompt Cache 会话续接与去防御性语言验收汇报。",
+  "description": "在 Antigravity 中编排本地 OpenAI Codex CLI（默认 gpt-6.3-astra high），内置全中文可视化控制台、防堵塞自动解堵与调度、结构化 JSON 回执、Prompt Cache 会话续接与去防御性语言验收汇报。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 Codex 可视化控制台查看任务进度、缓存命中率和日志",
-    "把这次多文件重构交给 Codex（gpt-6.2-sol high）执行，遇堵塞自动解决并给我直白验收结论",
+    "把这次多文件重构交给 Codex（gpt-6.3-astra high）执行，遇堵塞自动解决并给我直白验收结论",
     "用 Codex 审查我当前未提交的代码改动，只列出需要修的实质问题"
   ]
 }

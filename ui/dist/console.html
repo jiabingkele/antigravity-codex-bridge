@@ -287,7 +287,7 @@ container holding the app. Specify either width or maxWidth, and either height o
              </select>
              <button class="btn btn-primary" data-action="submit-resume">\u53D1\u9001\u5230 Codex \u7EED\u8DD1</button>
            </div>`:'<div style="color:var(--fg-3)">\u8BE5\u4EFB\u52A1\u5C1A\u672A\u751F\u6210 session_id\uFF08\u53EF\u80FD\u662F ephemeral \u6216\u542F\u52A8\u5373\u5931\u8D25\uFF09\uFF0C\u65E0\u6CD5\u7EED\u63A5\u3002</div>'}
-  </div>`}function h0(){if(!x.modal)return"";let e=x.dashboard;if(x.modal==="dispatch"){let t=x.taskDetail?.task?.cwd||e?.tasks?.[0]?.cwd||"",n=e?.environment?.default_model||"gpt-6.2-sol",o=e?.environment?.default_reasoning_effort||"high";return`<div class="modal-backdrop" data-modal-backdrop="true">
+  </div>`}function h0(){if(!x.modal)return"";let e=x.dashboard;if(x.modal==="dispatch"){let t=x.taskDetail?.task?.cwd||e?.tasks?.[0]?.cwd||"",n=e?.environment?.default_model||"gpt-6.3-astra",o=e?.environment?.default_reasoning_effort||"high";return`<div class="modal-backdrop" data-modal-backdrop="true">
       <div class="modal">
         <div class="modal-header">
           <span>\u6D3E\u53D1\u65B0 Codex \u4EFB\u52A1</span>
@@ -374,7 +374,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       <div class="brand-group">
         <span class="brand-dot ${a}"></span>
         <span class="brand-title">Codex Console</span>
-        <span class="env-chip">${A(r.default_model||"gpt-6.2-sol")} \xB7 ${A(r.default_reasoning_effort||"high")}</span>
+        <span class="env-chip">${A(r.default_model||"gpt-6.3-astra")} \xB7 ${A(r.default_reasoning_effort||"high")}</span>
         <span class="env-chip">${A(r.codex_version||"codex")}</span>
       </div>
       <div class="topbar-actions">

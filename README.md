@@ -1,6 +1,6 @@
 # Antigravity Codex Bridge
 
-将 **Google Antigravity** 与本地 **OpenAI Codex CLI（默认 `gpt-6.2-sol` + `high` 思考深度）** 深度结合的一体化插件包：**零运行时依赖 MCP Server + 内置可视化控制台（MCP App）+ 防堵塞自动调度/接管规则 + 编排验收 Skill**。
+将 **Google Antigravity** 与本地 **OpenAI Codex CLI（默认 `gpt-6.3-astra` + `high` 思考深度）** 深度结合的一体化插件包：**零运行时依赖 MCP Server + 内置可视化控制台（MCP App）+ 防堵塞自动调度/接管规则 + 编排验收 Skill**。
 
 ---
 
@@ -8,7 +8,7 @@
 
 ### 1. 清晰的双模型分工、严审验收与全链路中文体验
 - **Antigravity（需求拆解 / 文档写作 / 前端审美展示 / 深度验收 / 自动解堵）**：全程使用**简体中文**思考与沟通，直接负责**一切文档写作任务**（含从零撰写与修改润色）及**一切前端视觉审美与展示任务**；派单给 Codex 时只传需求目标、约束与验收标准，不越权代写实现；收到返回后执行**防偷懒 + 查隐形 Bug 四重门严审**，并剥离 GPT 式防御性套话，呈现直白高可读的验收讲解。
-- **本地 Codex CLI（复杂数学、深度代码搜索与后端工程主体）**：默认以 `gpt-6.2-sol`（`reasoning_effort="high"`）接收中文任务单与内置中文执行契约，独立承担复杂数学推导与数值/算法建模、深度代码库搜索、复杂后端逻辑实现、跨文件重构、疑难排错与 Code Review，过程日志与结构化回执均以简体中文输出。
+- **本地 Codex CLI（复杂数学、深度代码搜索与后端工程主体）**：默认以 `gpt-6.3-astra`（`reasoning_effort="high"`）接收中文任务单与内置中文执行契约，独立承担复杂数学推导与数值/算法建模、深度代码库搜索、复杂后端逻辑实现、跨文件重构、疑难排错与 Code Review，过程日志与结构化回执均以简体中文输出。
 
 ### 2. 极速 & 极省 Token 设计
 - **零运行时依赖**：MCP Server 仅使用 Node.js 内置标准库，控制台前端已预打包为单文件 `ui/dist/console.html`。在其他电脑安装**无需 `npm install` 或 `pip install`**，`git clone` 即用，Windows / macOS / Linux 完全通用。
@@ -89,7 +89,7 @@ cd antigravity-codex-bridge
 
 自定义默认档位示例：
 ```powershell
-.\scripts\install.ps1 -Model "gpt-6.2-sol" -ReasoningEffort "high" -StartDaemon
+.\scripts\install.ps1 -Model "gpt-6.3-astra" -ReasoningEffort "high" -StartDaemon
 ```
 
 **macOS / Linux：**
@@ -145,7 +145,7 @@ codex app-server daemon start
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `CODEX_BRIDGE_MODEL` | `gpt-6.2-sol` | 默认模型 slug |
+| `CODEX_BRIDGE_MODEL` | `gpt-6.3-astra` | 默认模型 slug |
 | `CODEX_BRIDGE_REASONING_EFFORT` | `high` | 默认思考深度（`low` / `medium` / `high` / `xhigh`） |
 | `CODEX_BRIDGE_MAX_CONCURRENCY` | `2` | 默认最大并发数（也可在控制台实时调整） |
 | `CODEX_BRIDGE_STALL_TIMEOUT_SEC` | `600` | 基础无进展观察阈值秒数（60~3600；深度推理与长命令自动宽限并做 CPU/文件二次复核） |

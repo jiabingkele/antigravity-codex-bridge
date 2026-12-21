@@ -5,7 +5,7 @@
    - 下发给 Codex（GPT）的所有任务指令（`codex_run.task`、`codex_resume.instruction`、`codex_review.instructions`），以及写入控制台的取消原因（`codex_cancel.reason`）和自动解堵摘要（`codex_mark_resolved.summary`），**必须全部使用简体中文**，确保 Codex 的过程日志、回执与控制台展示均自然以中文呈现。
 
 2. **派发路由边界**（当 `codex-bridge` MCP 服务可用且用户未明确指定例外时）：
-   - **走 Codex 插件**：复杂数学推导与数值/算法建模、复杂代码编程与重构、深度代码库搜索与疑难排错、后端核心逻辑实现、自动化测试与工程化 Git/上传任务。激活 `codex-orchestrator` skill 并派发给 `codex_run`（默认 `gpt-6.2-sol`，复杂数学/工程/深度搜索用 `reasoning_effort: "high"`，中等纯代码/Git 工程操作可用 `"medium"`）。
+   - **走 Codex 插件**：复杂数学推导与数值/算法建模、复杂代码编程与重构、深度代码库搜索与疑难排错、后端核心逻辑实现、自动化测试与工程化 Git/上传任务。激活 `codex-orchestrator` skill 并派发给 `codex_run`（默认 `gpt-6.3-astra`，复杂数学/工程/深度搜索用 `reasoning_effort: "high"`，中等纯代码/Git 工程操作可用 `"medium"`）。
    - **全部由 Antigravity 直接完成（不走插件）**：
      - **一切文档与写作类任务**（含第一次从零撰写与后续修改润色：论文、报告、方案、README、说明文档、文案、Markdown/Word 文档、翻译总结、规则编辑、去 AI 味/去防御性改写）；
      - **一切前端审美与展示相关任务**（UI 视觉设计、美学排版、交互动效体验、可视化呈现与面向用户的讲解展示）。

@@ -21,7 +21,7 @@ import { performance } from "node:perf_hooks";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createActivityWatchdog, createWorkspaceMonitor, sampleProcessTree, stderrProgressKey } from "./codex-activity.mjs";
-import { codexInvocation, diagnoseCodexLaunch, getCodexCli, invalidateCodexCli } from "./codex-cli.mjs";
+import { codexInvocation, diagnoseCodexLaunch, getCodexCli, invalidateCodexCli, syncLoopbackProxyEnv } from "./codex-cli.mjs";
 
 const SERVER_NAME = "codex-bridge";
 const SERVER_VERSION = "2.1.0";
@@ -40,7 +40,7 @@ const RESULT_SCHEMA_PATH = path.join(PLUGIN_ROOT, "schemas", "codex-result.schem
 const REVIEW_SCHEMA_PATH = path.join(PLUGIN_ROOT, "schemas", "codex-review.schema.json");
 const DEFAULT_CONSOLE_HTML_PATH = path.join(PLUGIN_ROOT, "ui", "dist", "console.html");
 
-const DEFAULT_MODEL = process.env.CODEX_BRIDGE_MODEL || "gpt-6.2-sol";
+const DEFAULT_MODEL = process.env.CODEX_BRIDGE_MODEL || "gpt-6.3-astra";
 const DEFAULT_REASONING_EFFORT = process.env.CODEX_BRIDGE_REASONING_EFFORT || "high";
 const DEFAULT_SANDBOX = process.env.CODEX_BRIDGE_SANDBOX || "workspace-write";
 const DEFAULT_PROFILE = process.env.CODEX_BRIDGE_PROFILE || "";
@@ -611,9 +611,10 @@ async function runCodexSubprocess({
     }
 
     const workspaceStartedAt = Date.now();
+    const spawnEnv = process.env.CODEX_BIN ? env : syncLoopbackProxyEnv(env);
     let child;
     try {
-      const invocation = codexInvocation(codexBin, args, env);
+      const invocation = codexInvocation(codexBin, args, spawnEnv);
       child = spawn(invocation.file, invocation.args, { ...invocation.options, cwd, detached: process.platform !== "win32" });
     } catch (err) {
       invalidateCodexCli(cli);
@@ -1255,28 +1256,43 @@ async function handleCodexReview(params) {
 
   const waitPromise = enqueueTask(task, async (t, job) => {
     const outputFile = tempReceiptFile("review");
-    const args = ["exec", "review"];
+    // codex-cli 0.179+ 不再支持 `codex exec review --output-schema`，按官方要求改为
+    // `codex exec -s read-only --ephemeral --output-schema` 配合代码审查指令执行。
+    const args = ["exec"];
     args.push("-m", model);
     args.push("-c", `model_reasoning_effort="${reasoningEffort}"`);
+    args.push("-s", "read-only");
+    args.push("-C", cwd);
+    if (!isInsideGitRepo(cwd)) {
+      args.push("--skip-git-repo-check");
+    }
     if (remote) args.push("--remote", remote);
     args.push("--ephemeral");
     args.push("--output-schema", REVIEW_SCHEMA_PATH);
     args.push("-o", outputFile);
     args.push("--json");
+    args.push("-");
 
     const hasCustomInstructions =
       typeof params.instructions === "string" && params.instructions.trim().length > 0;
-    let stdinText = "";
+    const scopeLines = [];
     if (params.commit) {
-      args.push("--commit", String(params.commit));
+      scopeLines.push(`审查目标：使用只读 Git 命令检查提交 ${String(params.commit)} 引入的全部代码改动（如 git show ${String(params.commit)}）。`);
     } else if (params.base) {
-      args.push("--base", String(params.base));
-    } else if (hasCustomInstructions) {
-      args.push("-");
-      stdinText = `${params.instructions.trim()}\n\n请全程使用简洁客观的简体中文，仅输出符合审查 Schema 的合法 JSON，禁止免责声明与防御性措辞。\n`;
+      scopeLines.push(`审查目标：使用只读 Git 命令对比基准分支 ${String(params.base)} 与当前工作区/HEAD 的全部差异（如 git diff ${String(params.base)}...HEAD 与未提交改动）。`);
     } else {
-      args.push("--uncommitted");
+      scopeLines.push("审查目标：使用只读 Git 命令检查当前工作区的未提交改动（含 git status、git diff、git diff --cached 及新增文件）。");
     }
+    if (hasCustomInstructions) {
+      scopeLines.push(`附加审查重点：\n${params.instructions.trim()}`);
+    }
+    const stdinText = [
+      "请对当前仓库执行严格只读代码审查（严禁修改任何文件）。",
+      ...scopeLines,
+      "重点排查：隐形 Bug、边界与非法输入处理、数值与公式精度、并发与状态一致性、异常吞错/占位偷懒实现以及上下游接口兼容性。",
+      "请全程使用简洁客观的简体中文，最终严格输出符合 output-schema 的合法 JSON，禁止免责声明、防御性措辞与泛泛建议。",
+      "",
+    ].join("\n\n");
 
     const run = await runCodexSubprocess({
       task: t,
@@ -1662,7 +1678,7 @@ const TOOLS = [
   {
     name: "codex_run",
     description:
-      "Delegate a coding, refactoring, or documentation task to local OpenAI Codex CLI (default: gpt-6.2-sol, reasoning_effort=high). Enforces strict JSON receipts, isolates raw logs to disk, enforces concurrency/cwd write-locks, and detects stalls automatically.",
+      "Delegate a coding, refactoring, or documentation task to local OpenAI Codex CLI (default: gpt-6.3-astra, reasoning_effort=high). Enforces strict JSON receipts, isolates raw logs to disk, enforces concurrency/cwd write-locks, and detects stalls automatically.",
     inputSchema: {
       type: "object",
       required: ["task", "cwd"],

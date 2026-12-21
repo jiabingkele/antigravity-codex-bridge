@@ -8,13 +8,14 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { setTimeout as delay } from "node:timers/promises";
-import { createActivityWatchdog, createWorkspaceMonitor, sampleProcessTree } from "../server/codex-activity.mjs";
+import { createActivityWatchdog, createWorkspaceMonitor, sampleProcessTree, stderrProgressKey } from "../server/codex-activity.mjs";
 import {
   buildCodexEnvironment,
   diagnoseCodexLaunch,
   findStoreCodex,
   localCodexCandidates,
   storeCodexCandidates,
+  syncLoopbackProxyEnv,
 } from "../server/codex-cli.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -379,7 +380,7 @@ import { spawn } from "node:child_process";
 
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
-  console.log("codex-cli 0.171.0-mock");
+  console.log("codex-cli 0.179.0-mock");
   process.exit(0);
 }
 
@@ -434,9 +435,15 @@ if (stdinText.includes("RATE_LIMIT_TRIGGER")) {
 }
 
 const isResume = args[0] === "exec" && args[1] === "resume";
-const isReview = args[0] === "exec" && args[1] === "review";
+const isReviewSubcommand = args[0] === "exec" && args[1] === "review";
+const isReview = isReviewSubcommand || Boolean(schemaPath && schemaPath.endsWith("codex-review.schema.json"));
 
-if ((isResume || isReview) && (args.includes("-C") || args.includes("-s"))) {
+if (isReviewSubcommand && args.includes("--output-schema")) {
+  console.error("Error: --output-schema is not supported with \`codex exec review\`. Use \`codex exec --output-schema\` with a review prompt instead.");
+  process.exit(1);
+}
+
+if ((isResume || isReviewSubcommand) && (args.includes("-C") || args.includes("-s"))) {
   console.error("Invalid flag passed to resume/review: " + JSON.stringify(args));
   process.exit(2);
 }
@@ -824,7 +831,7 @@ test("跳过无效候选并在旧 PATH 下自动探测和执行 npm 启动器", 
   const { status, report } = selfTest(env);
   assert.equal(status, 0, JSON.stringify(report));
   assert.equal(report.codex_binary, launcher);
-  assert.equal(report.codex_version, "codex-cli 0.171.0-mock");
+  assert.equal(report.codex_version, "codex-cli 0.179.0-mock");
 
   const client = new McpTestClient(env);
   try {
@@ -860,7 +867,7 @@ test("显式 CLI 路径缺失时自检和任务给出中文诊断，安装后控
     assert.match(failed.blocker.auto_recovery_hint, /重新派发任务/);
     assert.equal(createMockCodex(root), launcher);
     await new Promise((resolve) => setTimeout(resolve, 2600));
-    assert.equal(await version(), "codex-cli 0.171.0-mock");
+    assert.equal(await version(), "codex-cli 0.179.0-mock");
     fs.unlinkSync(launcher);
     assert.equal(await version(), "Codex CLI 不可用");
     createMockCodex(root);
@@ -923,6 +930,9 @@ test("codex_run 和 codex_resume 将网络约束注入 CLI 标准输入，运行
     assert.equal(run.status, "done");
     const runCapture = JSON.parse(fs.readFileSync(captureFile, "utf8"));
     assertExecutionContract(runCapture.stdinText, task);
+    const modelIndex = runCapture.args.indexOf("-m");
+    assert.notEqual(modelIndex, -1);
+    assert.equal(runCapture.args[modelIndex + 1], "gpt-6.3-astra");
     const sandboxIndex = runCapture.args.indexOf("-s");
     assert.notEqual(sandboxIndex, -1);
     assert.equal(runCapture.args[sandboxIndex + 1], "workspace-write");
@@ -940,6 +950,72 @@ test("codex_run 和 codex_resume 将网络约束注入 CLI 标准输入，运行
   }
 });
 
+test("codex_review 对齐 codex-cli 0.179.0 使用 read-only exec 与审查 schema，并支持 base/commit/instructions", async (t) => {
+  const cwd = testDirectory(t);
+  const captureFile = path.join(cwd, "review-capture.json");
+  const client = new McpTestClient(isolatedServerEnv(cwd, {
+    CODEX_BIN: createMockCodex(cwd),
+    CODEX_BRIDGE_MODEL: "",
+    MOCK_CAPTURE_FILE: captureFile,
+  }));
+
+  try {
+    const cases = [
+      { params: { cwd }, expectText: /未提交改动/ },
+      { params: { cwd, base: "main", instructions: "重点排查空指针" }, expectText: /基准分支 main[\s\S]*重点排查空指针/ },
+      { params: { cwd, commit: "abc1234" }, expectText: /提交 abc1234/ },
+    ];
+    for (const item of cases) {
+      const resp = await toolData(client, "codex_review", item.params);
+      assert.equal(resp.status, "done", JSON.stringify(resp));
+      assert.equal(resp.review?.verdict, "changes_requested");
+      const cap = JSON.parse(fs.readFileSync(captureFile, "utf8"));
+      assert.equal(cap.args[0], "exec");
+      assert.notEqual(cap.args[1], "review");
+      assert.equal(cap.args[cap.args.indexOf("-m") + 1], "gpt-6.3-astra");
+      assert.equal(cap.args[cap.args.indexOf("-s") + 1], "read-only");
+      assert.equal(cap.args[cap.args.indexOf("-C") + 1], cwd);
+      assert.ok(cap.args.includes("--ephemeral"));
+      assert.ok(cap.args.includes("--output-schema"));
+      assert.equal(cap.schemaExists, true);
+      assert.match(cap.stdinText, item.expectText);
+    }
+  } finally {
+    await client.close();
+  }
+});
+
+test("stderrProgressKey 过滤 codex-cli 0.179.0 审批提示与模型/WebSocket 噪声", () => {
+  for (const line of [
+    "2026-12-21T08:59:25.222819Z ERROR codex_models_manager::manager: failed to refresh available models: request timed out",
+    "2026-12-21T08:59:32.744692Z  WARN codex_mcp_startup: MCP server unavailable server_name=\"codex_apps\"",
+    "2026-12-21T08:59:34.748299Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown",
+    "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.",
+    "- To review requests yourself, run this turn from the TUI.",
+    "- To change the thread's saved reviewer, pass `--config 'approvals_reviewer=\"auto_review\"'` to `codex exec resume`.",
+    "- To disable approval prompts for this and future turns, pass `--config 'approval_policy=\"never\"'` to `codex exec resume`.",
+  ]) {
+    assert.equal(stderrProgressKey(line), null, `应过滤噪声行: ${line}`);
+  }
+  assert.equal(stderrProgressKey("正在运行 18 项单元测试..."), "正在运行 18 项单元测试...");
+});
+
+test("syncLoopbackProxyEnv 自动对齐陈旧回环代理端口并保留远端代理", () => {
+  const synced = syncLoopbackProxyEnv(
+    { HTTP_PROXY: "http://127.0.0.1:7892", HTTPS_PROXY: "http://127.0.0.1:7892", https_proxy: "http://localhost:7892" },
+    () => "http://127.0.0.1:7890",
+  );
+  assert.equal(synced.HTTP_PROXY, "http://127.0.0.1:7890");
+  assert.equal(synced.HTTPS_PROXY, "http://127.0.0.1:7890");
+  assert.equal(synced.https_proxy, "http://127.0.0.1:7890");
+
+  const corporate = { HTTPS_PROXY: "http://proxy.corp.internal:8080" };
+  assert.equal(syncLoopbackProxyEnv(corporate, () => "http://127.0.0.1:7890"), corporate);
+
+  const unchanged = { HTTPS_PROXY: "http://127.0.0.1:7890" };
+  assert.equal(syncLoopbackProxyEnv(unchanged, () => null), unchanged);
+});
+
 test("MCP 服务、可视化控制台、调度与堵塞恢复全流程", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-bridge-v2-test-"));
   const dataDir = path.join(tmpDir, "data");
@@ -950,7 +1026,7 @@ test("MCP 服务、可视化控制台、调度与堵塞恢复全流程", async (
   const client = new McpTestClient({
     CODEX_BIN: mockBin,
     CODEX_BRIDGE_DATA_DIR: dataDir,
-    CODEX_BRIDGE_MODEL: "gpt-6.2-sol",
+    CODEX_BRIDGE_MODEL: "gpt-6.3-astra",
     CODEX_BRIDGE_REASONING_EFFORT: "high",
   });
 

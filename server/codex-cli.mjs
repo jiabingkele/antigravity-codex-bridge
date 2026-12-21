@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -301,4 +301,62 @@ export async function getCodexCli({ retryFailure = false } = {}) {
 
 export function invalidateCodexCli(result) {
   if (cachedProbe?.result === result) cachedProbe = null;
+}
+
+const LOOPBACK_PROXY_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::(\d+))?\/?$/i;
+
+function normalizeWindowsProxyServer(raw) {
+  const val = String(raw || "").trim();
+  if (!val) return "";
+  let chosen = "";
+  if (val.includes("=")) {
+    for (const part of val.split(";")) {
+      const item = part.trim();
+      if (/^https=/i.test(item)) {
+        chosen = item.slice(6).trim();
+        break;
+      }
+      if (/^http=/i.test(item) && !chosen) chosen = item.slice(5).trim();
+    }
+  } else {
+    chosen = val;
+  }
+  if (!chosen) return "";
+  return chosen.includes("://") ? chosen : `http://${chosen}`;
+}
+
+function readWindowsSystemProxy(env) {
+  if (!isWindows) return null;
+  const regExe = path.join(env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
+  const res = spawnSync(
+    regExe,
+    ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"],
+    { encoding: "utf8", timeout: 1500, windowsHide: true },
+  );
+  if (res.status !== 0 || !res.stdout) return null;
+  const enabledMatch = res.stdout.match(/^\s*ProxyEnable\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)/im);
+  const enabled = enabledMatch ? Number(enabledMatch[1]) === 1 : false;
+  if (!enabled) return null;
+  const serverMatch = res.stdout.match(/^\s*ProxyServer\s+REG_SZ\s+(.+)$/im);
+  const proxyUrl = normalizeWindowsProxyServer(serverMatch?.[1] || "");
+  return LOOPBACK_PROXY_RE.test(proxyUrl) ? proxyUrl : null;
+}
+
+export function syncLoopbackProxyEnv(env, readSystemProxy = readWindowsSystemProxy) {
+  if (!env || typeof env !== "object") return env;
+  const keys = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
+  const hasLoopback = keys.some((key) => LOOPBACK_PROXY_RE.test(String(env[key] || "").trim()));
+  if (!hasLoopback) return env;
+  const activeProxy = readSystemProxy(env);
+  if (!activeProxy || !LOOPBACK_PROXY_RE.test(activeProxy)) return env;
+  let changed = false;
+  const next = { ...env };
+  for (const key of keys) {
+    const current = String(next[key] || "").trim();
+    if (LOOPBACK_PROXY_RE.test(current) && current.toLowerCase() !== activeProxy.toLowerCase()) {
+      next[key] = activeProxy;
+      changed = true;
+    }
+  }
+  return changed ? next : env;
 }

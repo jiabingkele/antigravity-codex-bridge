@@ -6,7 +6,7 @@
         "${PLUGIN_ROOT}/server/codex-mcp-server.mjs"
       ],
       "env": {
-        "CODEX_BRIDGE_MODEL": "gpt-6.2-sol",
+        "CODEX_BRIDGE_MODEL": "gpt-6.3-astra",
         "CODEX_BRIDGE_REASONING_EFFORT": "high",
         "CODEX_BRIDGE_MAX_CONCURRENCY": "2",
         "CODEX_BRIDGE_TIMEOUT_SEC": "0",

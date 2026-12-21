@@ -2,7 +2,7 @@
 set -euo pipefail
 
 INSTALL_DIR="${HOME}/.gemini/config/plugins/codex-bridge"
-MODEL="gpt-6.2-sol"
+MODEL="gpt-6.3-astra"
 REASONING_EFFORT="high"
 START_DAEMON=0
 
@@ -77,7 +77,7 @@ else
 fi
 
 # 3. Apply custom defaults if overridden
-if [[ "${MODEL}" != "gpt-6.2-sol" || "${REASONING_EFFORT}" != "high" ]]; then
+if [[ "${MODEL}" != "gpt-6.3-astra" || "${REASONING_EFFORT}" != "high" ]]; then
   node -e '
     const fs = require("fs");
     const p = process.argv[1];

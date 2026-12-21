@@ -109,7 +109,7 @@ export function createWorkspaceMonitor(cwd, { dataDir, startedAt, onActivity }) 
   };
 }
 
-const noise = /could not create PATH aliases|\bcodex_analytics\b|\bcodex_otel\b|\btelemetry\b.*\b(?:failed|warning|error|disabled)\b|^reconnecting\b/i;
+const noise = /could not create PATH aliases|\bcodex_analytics\b|\bcodex_otel\b|\bcodex_models_manager::|\bcodex_mcp_startup\b|\bcodex_api::endpoint::responses_websocket\b|\btelemetry\b.*\b(?:failed|warning|error|disabled)\b|^reconnecting\b|This thread is configured to ask a human for approval|^-\s+To (?:review requests yourself|change the thread's saved reviewer|disable approval prompts)\b/i;
 
 export function stderrProgressKey(line) {
   const text = stripVTControlCharacters(line).trim();

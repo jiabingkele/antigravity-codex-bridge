@@ -755,7 +755,7 @@ function renderModal() {
 
   if (uiState.modal === "dispatch") {
     const defaultCwd = uiState.taskDetail?.task?.cwd || dash?.tasks?.[0]?.cwd || "";
-    const defModel = dash?.environment?.default_model || "gpt-6.2-sol";
+    const defModel = dash?.environment?.default_model || "gpt-6.3-astra";
     const defEffort = dash?.environment?.default_reasoning_effort || "high";
     return `<div class="modal-backdrop" data-modal-backdrop="true">
       <div class="modal">
@@ -925,7 +925,7 @@ function renderConsole(dash) {
       <div class="brand-group">
         <span class="brand-dot ${dotClass}"></span>
         <span class="brand-title">Codex Console</span>
-        <span class="env-chip">${escapeHtml(env.default_model || "gpt-6.2-sol")} · ${escapeHtml(env.default_reasoning_effort || "high")}</span>
+        <span class="env-chip">${escapeHtml(env.default_model || "gpt-6.3-astra")} · ${escapeHtml(env.default_reasoning_effort || "high")}</span>
         <span class="env-chip">${escapeHtml(env.codex_version || "codex")}</span>
       </div>
       <div class="topbar-actions">

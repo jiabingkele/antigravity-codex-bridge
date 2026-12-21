@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $HOME ".gemini\config\plugins\codex-bridge"),
-    [string]$Model = "gpt-6.2-sol",
+    [string]$Model = "gpt-6.3-astra",
     [string]$ReasoningEffort = "high",
     [switch]$StartDaemon
 )
@@ -75,7 +75,7 @@ if ($RepoRoot.Path.TrimEnd('\') -ieq $TargetResolved.TrimEnd('\')) {
 }
 
 # 3. Apply custom default model / reasoning effort if requested
-if ($Model -ne "gpt-6.2-sol" -or $ReasoningEffort -ne "high") {
+if ($Model -ne "gpt-6.3-astra" -or $ReasoningEffort -ne "high") {
     $mcpConfigPath = Join-Path $TargetResolved "mcp_config.json"
     $cfg = Get-Content $mcpConfigPath -Raw | ConvertFrom-Json
     $cfg.mcpServers.'codex-bridge'.env.CODEX_BRIDGE_MODEL = $Model

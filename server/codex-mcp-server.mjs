@@ -43,6 +43,8 @@ const DEFAULT_CONSOLE_HTML_PATH = path.join(PLUGIN_ROOT, "ui", "dist", "console.
 const DEFAULT_MODEL = process.env.CODEX_BRIDGE_MODEL || "gpt-6.3-astra";
 const DEFAULT_REASONING_EFFORT = process.env.CODEX_BRIDGE_REASONING_EFFORT || "high";
 const DEFAULT_SANDBOX = process.env.CODEX_BRIDGE_SANDBOX || "workspace-write";
+const WINDOWS_SANDBOX_MODES = new Set(["unelevated", "elevated"]);
+const DEFAULT_WINDOWS_SANDBOX = configuredWindowsSandbox(process.env.CODEX_BRIDGE_WINDOWS_SANDBOX);
 const DEFAULT_PROFILE = process.env.CODEX_BRIDGE_PROFILE || "";
 const DEFAULT_REMOTE = process.env.CODEX_BRIDGE_REMOTE || "";
 const MAX_TIMEOUT_SEC = Math.floor(2 ** 31 / 1000);
@@ -53,6 +55,19 @@ const DEFAULT_TIMEOUT_SEC = configuredSeconds(process.env.CODEX_BRIDGE_TIMEOUT_S
 const DEFAULT_STALL_TIMEOUT_SEC = configuredSeconds(process.env.CODEX_BRIDGE_STALL_TIMEOUT_SEC, MIN_STALL_SEC, MAX_STALL_SEC) ?? 600;
 const DEFAULT_MAX_CONCURRENCY = Math.max(1, Number(process.env.CODEX_BRIDGE_MAX_CONCURRENCY || 2));
 const MAX_STORED_TASKS = 120;
+
+function configuredWindowsSandbox(value) {
+  if (process.platform !== "win32") return "";
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (!normalized) return "unelevated";
+  if (normalized === "inherit") return "";
+  return WINDOWS_SANDBOX_MODES.has(normalized) ? normalized : "unelevated";
+}
+
+function appendWindowsSandboxArgs(args, sandbox) {
+  if (!DEFAULT_WINDOWS_SANDBOX || sandbox === "danger-full-access") return;
+  args.push("-c", `windows.sandbox="${DEFAULT_WINDOWS_SANDBOX}"`);
+}
 
 function configuredSeconds(value, minimum, maximum) {
   if (typeof value !== "number" && (typeof value !== "string" || value.trim() === "")) return undefined;
@@ -1090,6 +1105,7 @@ async function handleCodexRun(params) {
       args.push("-c", `model_reasoning_effort="${reasoningEffort}"`);
     }
     args.push("-s", sandbox);
+    appendWindowsSandboxArgs(args, sandbox);
     args.push("-C", cwd);
     if (worktree) args.push("--worktree");
     if (params.ephemeral === true) args.push("--ephemeral");
@@ -1177,6 +1193,7 @@ async function handleCodexResume(params) {
     if (params.reasoning_effort) {
       args.push("-c", `model_reasoning_effort="${params.reasoning_effort}"`);
     }
+    appendWindowsSandboxArgs(args, task.sandbox);
     if (params.skip_git_repo_check === true || !isInsideGitRepo(cwd)) {
       args.push("--skip-git-repo-check");
     }
@@ -1262,6 +1279,7 @@ async function handleCodexReview(params) {
     args.push("-m", model);
     args.push("-c", `model_reasoning_effort="${reasoningEffort}"`);
     args.push("-s", "read-only");
+    appendWindowsSandboxArgs(args, "read-only");
     args.push("-C", cwd);
     if (!isInsideGitRepo(cwd)) {
       args.push("--skip-git-repo-check");
@@ -2239,6 +2257,7 @@ async function runSelfTest() {
       : cli.error ? { codex_error: cli.error } : {}),
     default_model: DEFAULT_MODEL,
     default_reasoning_effort: DEFAULT_REASONING_EFFORT,
+    ...(process.platform === "win32" ? { windows_sandbox: DEFAULT_WINDOWS_SANDBOX || "inherit" } : {}),
     max_concurrency: DEFAULT_MAX_CONCURRENCY,
     default_timeout_seconds: DEFAULT_TIMEOUT_SEC,
     stall_timeout_seconds: DEFAULT_STALL_TIMEOUT_SEC,

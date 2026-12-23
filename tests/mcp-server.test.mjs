@@ -936,6 +936,9 @@ test("codex_run 和 codex_resume 将网络约束注入 CLI 标准输入，运行
     const sandboxIndex = runCapture.args.indexOf("-s");
     assert.notEqual(sandboxIndex, -1);
     assert.equal(runCapture.args[sandboxIndex + 1], "workspace-write");
+    if (isWindows) {
+      assert.ok(runCapture.args.includes('windows.sandbox="unelevated"'));
+    }
 
     const instruction = "修复 src/demo.js 中的边界情况";
     const resume = await toolData(client, "codex_resume", {
@@ -944,9 +947,66 @@ test("codex_run 和 codex_resume 将网络约束注入 CLI 标准输入，运行
     assert.equal(resume.status, "done");
     const resumeCapture = JSON.parse(fs.readFileSync(captureFile, "utf8"));
     assert.deepEqual(resumeCapture.args.slice(0, 2), ["exec", "resume"]);
+    if (isWindows) {
+      assert.ok(resumeCapture.args.includes('windows.sandbox="unelevated"'));
+    }
     assertExecutionContract(resumeCapture.stdinText, instruction);
   } finally {
     await client.close();
+  }
+});
+
+test("Windows 沙盒后端默认使用 unelevated 避免 UAC 弹窗，并支持 inherit / elevated / danger-full-access", { skip: !isWindows }, async (t) => {
+  const cwd = testDirectory(t);
+  const captureFile = path.join(cwd, "win-sandbox-capture.json");
+  const mockBin = createMockCodex(cwd);
+
+  const defaultClient = new McpTestClient(isolatedServerEnv(cwd, {
+    CODEX_BIN: mockBin,
+    CODEX_BRIDGE_WINDOWS_SANDBOX: "",
+    MOCK_CAPTURE_FILE: captureFile,
+  }));
+  try {
+    const fullAccess = await toolData(defaultClient, "codex_run", {
+      cwd, task: "全开放沙盒不注入 windows.sandbox", sandbox: "danger-full-access", include_diff_stat: false,
+    });
+    assert.equal(fullAccess.status, "done");
+    const fullCap = JSON.parse(fs.readFileSync(captureFile, "utf8"));
+    assert.ok(!fullCap.args.some((arg) => arg.startsWith("windows.sandbox=")));
+
+    const review = await toolData(defaultClient, "codex_review", { cwd });
+    assert.equal(review.status, "done");
+    const reviewCap = JSON.parse(fs.readFileSync(captureFile, "utf8"));
+    assert.ok(reviewCap.args.includes('windows.sandbox="unelevated"'));
+  } finally {
+    await defaultClient.close();
+  }
+
+  for (const [envValue, expectedArg, expectedReport] of [
+    ["inherit", null, "inherit"],
+    ["elevated", 'windows.sandbox="elevated"', "elevated"],
+  ]) {
+    const serverEnv = isolatedServerEnv(cwd, {
+      CODEX_BIN: mockBin,
+      CODEX_BRIDGE_WINDOWS_SANDBOX: envValue,
+      MOCK_CAPTURE_FILE: captureFile,
+    });
+    const { status, report } = selfTest(serverEnv);
+    assert.equal(status, 0);
+    assert.equal(report.windows_sandbox, expectedReport);
+
+    const client = new McpTestClient(serverEnv);
+    try {
+      const run = await toolData(client, "codex_run", {
+        cwd, task: `测试 windows.sandbox=${envValue}`, include_diff_stat: false,
+      });
+      assert.equal(run.status, "done");
+      const cap = JSON.parse(fs.readFileSync(captureFile, "utf8"));
+      if (expectedArg) assert.ok(cap.args.includes(expectedArg));
+      else assert.ok(!cap.args.some((arg) => arg.startsWith("windows.sandbox=")));
+    } finally {
+      await client.close();
+    }
   }
 });
 

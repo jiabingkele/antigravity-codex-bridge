@@ -107,9 +107,10 @@ chmod +x scripts/install.sh
 - 若控制台显示 **Codex CLI 不可用**、`spawn codex ENOENT` 或启动脚本找不到 `node`，在插件目录运行 `node server/codex-mcp-server.mjs --self-test`，查看 `codex_binary`、`codex_version` 和失败时的 `codex_error`。若设置了 `CODEX_BIN`，请检查它指向的文件。npm 安装缺少原生组件时，可运行 `npm install -g @openai/codex@latest` 修复。
 - 安装或修复 CLI 后，刷新控制台并重新派发启动失败的任务。控制台会自动重试版本探测。若 Antigravity 本身还无法启动 `node`，请重启 Antigravity，让它读取安装 Node.js 后的系统环境。
 
-### Windows 沙箱故障
+### Windows 沙箱与 UAC 防弹窗
 
-默认保持 `workspace-write` 隔离保护；仅在受信任仓库遇到 `windows sandbox failed: app runtime provisioning service is unavailable`、或受限令牌导致 Windows 原生 `curl`/Schannel 报 `SEC_E_NO_CREDENTIALS` 且确需该能力时，按需在单次调用中传入 `sandbox: "danger-full-access"`（或启动 Codex Desktop 后重试）。若确实要全局放开，才在 `mcp_config.json` 的 `env` 中设置 `"CODEX_BRIDGE_SANDBOX": "danger-full-access"` 并重启 Antigravity。
+- 默认保持 `workspace-write` 隔离保护，并在 Windows 非交互执行时默认注入 `-c windows.sandbox="unelevated"`（使用 Windows 原生受限令牌沙盒），避免因 `~/.codex/config.toml` 配置了 `sandbox = "elevated"` 或本地代理端口变更而反复弹出 `codex-windows-sandbox-setup.exe` 的 UAC 提权窗口。如需沿用本机 `config.toml` 配置，可将 `CODEX_BRIDGE_WINDOWS_SANDBOX` 设为 `inherit`。
+- 仅在受信任仓库遇到 `windows sandbox failed: app runtime provisioning service is unavailable`、或受限令牌导致 Windows 原生 `curl`/Schannel 报 `SEC_E_NO_CREDENTIALS` 且确需该能力时，按需在单次调用中传入 `sandbox: "danger-full-access"`（或启动 Codex Desktop 后重试）。若确实要全局放开，才在 `mcp_config.json` 的 `env` 中设置 `"CODEX_BRIDGE_SANDBOX": "danger-full-access"` 并重启 Antigravity。
 
 ---
 
@@ -151,6 +152,7 @@ codex app-server daemon start
 | `CODEX_BRIDGE_STALL_TIMEOUT_SEC` | `600` | 基础无进展观察阈值秒数（60~3600；深度推理与长命令自动宽限并做 CPU/文件二次复核） |
 | `CODEX_BRIDGE_TIMEOUT_SEC` | `0` | 单任务总时长硬上限秒数（`0` 表示关闭总时长限制，正数表示开启） |
 | `CODEX_BRIDGE_SANDBOX` | `workspace-write` | 默认 Codex 沙盒策略 |
+| `CODEX_BRIDGE_WINDOWS_SANDBOX` | `unelevated`（仅 Windows） | Windows 沙盒后端模式：`unelevated`（默认，防 UAC 弹窗）/ `elevated` / `inherit`（沿用 `config.toml`） |
 | `CODEX_BRIDGE_PROFILE` | *(空)* | 若填写则优先使用 Codex `-p <profile>` |
 | `CODEX_BRIDGE_REMOTE` | *(空)* | 可选 `app-server` 远程/本地地址 |
 | `CODEX_BIN` | *(自动探测)* | 手动指定 `codex` 可执行文件路径 |
